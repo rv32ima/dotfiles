@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# nix codex from th per-user profile (home-manager, infra's claude-code.nix),
+# not pinterest's /usr/local/bin/codex. th MDM profile nd /etc/codex still apply
+# cuz codex reads those no matter which binary it is
+CODEX="/etc/profiles/per-user/$USER/bin/codex"
+
+# on th work laptop ai-sandbox is th execution boundary (thats why
+# ~/.codex/config.toml says approval never + danger-full-access). ai-sandbox
+# refuses 2 nest, so if we r already inside it (or its shim sent us here) just go
+if [[ "${AI_SANDBOX_ACTIVE:-}" != "1" && -x /usr/local/bin/ai-sandbox ]]; then
+  export AI_SANDBOX_QUIET=1
+  exec /usr/local/bin/ai-sandbox "$CODEX" "$@"
+fi
+
+exec "$CODEX" "$@"
