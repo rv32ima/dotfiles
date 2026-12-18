@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AGY="/etc/profiles/per-user/$USER/bin/agy"
+if [[ ! -x "$AGY" ]]; then
+  self_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  clean_path=":$PATH:"
+  clean_path="${clean_path//:$self_dir:/:}"
+  clean_path="${clean_path#:}"
+  clean_path="${clean_path%:}"
+  AGY="$(PATH="$clean_path" command -v agy)"
+fi
+
+skip_default_agent=0
+if [[ ! -f "$HOME/.gemini/config/agents/luna.md" ]]; then
+  skip_default_agent=1
+else
+  case "${1:-}" in
+    acp|agent|agents|changelog|help|install|mcp|mic-serve|models|plugin|plugins|remote-control|update)
+      skip_default_agent=1
+      ;;
+  esac
+  for arg in "$@"; do
+    case "$arg" in
+      -h|--help|-c|--continue|--conversation|--conversation=*|--agent|--agent=*)
+        skip_default_agent=1
+        break
+        ;;
+    esac
+  done
+fi
+
+if [[ "$skip_default_agent" -eq 0 ]]; then
+  exec "$AGY" --agent luna "$@"
+fi
+
+exec "$AGY" "$@"
