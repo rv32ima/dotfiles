@@ -1,0 +1,7 @@
+{ config, ... }:
+{
+  home.file.".config/jjui" = {
+    source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/.dotfiles/jjui";
+    recursive = true;
+  };
+}
