@@ -44,7 +44,7 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
             extra-substituters = https://cache.t4t.net
-            extra-trusted-public-keys = cache.t4t.net-1:7NimrD/skv9tL7c3UjgwMxpup/RNcvzd7yrH0QNnlF0= cache.t4t.net-2:hVEPAL1c8rOWJ/Nvh265pkwu7AWcLKxeQbZUPX0MFRE= cache.t4t.net-luna-sandbox-1:oq2Im28mKFI7uiMhHJQOlj7U25RJmHsKSVBSVdvoqHI=
+            extra-trusted-public-keys = cache.t4t.net-1:7NimrD/skv9tL7c3UjgwMxpup/RNcvzd7yrH0QNnlF0= cache.t4t.net-2:hVEPAL1c8rOWJ/Nvh265pkwu7AWcLKxeQbZUPX0MFRE= cache.t4t.net-luna-sandbox-1:oq2Im28mKFI7uiMhHJQOlj7U25RJmHsKSVBSVdvoqHI= cache.t4t.net-luna-sandbox-2:BirvlFeLExgVixfSISjQVqQ63rEfXTQgnI+b6NT9iLY=
 
       - name: Build luna-sandbox guest artifacts
         id: build

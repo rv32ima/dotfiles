@@ -37,6 +37,7 @@
     # never trusted by th colo/cloud fleet
     nix.settings.trusted-public-keys = [
       "cache.t4t.net-luna-sandbox-1:oq2Im28mKFI7uiMhHJQOlj7U25RJmHsKSVBSVdvoqHI="
+      "cache.t4t.net-luna-sandbox-2:BirvlFeLExgVixfSISjQVqQ63rEfXTQgnI+b6NT9iLY="
     ];
     # microvm-store-disk.erofs + nixos-system-luna-sandbox set allowSubstitutes = false,
     # so override tht here so infohazard pulls th cached arm64 closure from cache.t4t.net
