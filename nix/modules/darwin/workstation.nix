@@ -62,7 +62,7 @@
     # cant test SSH_AUTH_SOCK itself here: ssh runs Match exec thru $SHELL -c nd fish/zsh init
     # re-export it b4 th test runs. /bin/sh cuz $SHELL may b fish
     programs.ssh.extraConfig = ''
-      Match exec "/bin/sh -c 'test x$AI_SANDBOX_ACTIVE = x'"
+      Match exec "/bin/sh -c 'test -z \"''${AI_SANDBOX_ACTIVE:-}\"'"
         IdentityAgent ~/.ssh/agent.sock
     '';
 

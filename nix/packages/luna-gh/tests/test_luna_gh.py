@@ -68,8 +68,8 @@ class JwtTest(unittest.TestCase):
     def test_installation_token_flow_repo(self):
         calls = []
 
-        def fake_api(method, path, bearer):
-            calls.append((method, path))
+        def fake_api(method, path, bearer, data=None):
+            calls.append((method, path, data))
             if path == "/repos/rv32ima/dotfiles/installation":
                 return {"id": 99, "account": {"login": "rv32ima"}}
             return {"token": "dot-tok", "expires_at": "later", "permissions": {}}
@@ -83,8 +83,54 @@ class JwtTest(unittest.TestCase):
         self.assertEqual(tok["target"], "rv32ima")
         self.assertEqual(
             calls,
-            [("GET", "/repos/rv32ima/dotfiles/installation"), ("POST", "/app/installations/99/access_tokens")],
+            [
+                ("GET", "/repos/rv32ima/dotfiles/installation", None),
+                ("POST", "/app/installations/99/access_tokens", {"repositories": ["dotfiles"]}),
+            ],
         )
+
+    def test_installation_token_rejects_bad_org_before_url(self):
+        calls = []
+
+        def fake_api(method, path, bearer, data=None):
+            calls.append((method, path))
+            raise AssertionError("should not call api with invalid org")
+
+        for bad_org in ("../evil", "a/b", "t4t-net?x=1", "", "..", "evil\n/x"):
+            cfg = luna_gh.Config.from_env({"LUNA_GH_OPENSSL": OPENSSL, "LUNA_GH_ORG": bad_org})
+            with self.subTest(org=bad_org):
+                with self.assertRaises(ValueError):
+                    luna_gh.installation_token(
+                        cfg, read_key=lambda _: self.key, api=fake_api, now=lambda: 1_000_000
+                    )
+        self.assertEqual(calls, [])
+
+    def test_installation_token_rejects_bad_repo_before_url(self):
+        def fake_api(method, path, bearer, data=None):
+            raise AssertionError("should not call api with invalid repo")
+
+        cfg = luna_gh.Config.from_env({"LUNA_GH_OPENSSL": OPENSSL})
+        for bad_repo in ("../evil/x", "rv32ima/..", "rv32ima/dot/files", "rv32ima/dotfiles.git"):
+            with self.subTest(repo=bad_repo):
+                with self.assertRaises(ValueError):
+                    luna_gh.installation_token(
+                        cfg, repo=bad_repo, read_key=lambda _: self.key, api=fake_api, now=lambda: 1_000_000
+                    )
+
+    def test_api_timeout_and_json_body(self):
+        seen = {}
+
+        def fake_opener(req, timeout=None):
+            seen["timeout"] = timeout
+            seen["data"] = req.data
+            seen["content_type"] = req.get_header("Content-type")
+            return io.BytesIO(b'{"ok": true}')
+
+        out = luna_gh.api("POST", "/x", "jwt", data={"repositories": ["dotfiles"]}, opener=fake_opener)
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(seen["timeout"], 15)
+        self.assertEqual(json.loads(seen["data"]), {"repositories": ["dotfiles"]})
+        self.assertEqual(seen["content_type"], "application/json")
 
     def test_installation_token_flow_user_fallback_on_404(self):
         calls = []
@@ -141,6 +187,10 @@ class RepoParsingTest(unittest.TestCase):
             "evilgithub.com/foo/bar",
             "github.com.evil.com/foo/bar",
             "../evil",
+            "git@github.com:../evil",
+            "git@github.com:rv32ima/..",
+            "git@github.com:rv32ima/bad slug",
+            "git@github.com:rv32ima/%2e%2e",
         ):
             with self.subTest(raw=raw):
                 self.assertIsNone(luna_gh.parse_repo(raw))
@@ -197,6 +247,31 @@ class CredentialTest(unittest.TestCase):
     def test_store_and_erase_are_noops(self):
         for action in ("store", "erase"):
             self.assertEqual(luna_gh.credential(action, "protocol=https\nhost=github.com\npassword=x\n", self.boom), "")
+
+
+class MainTest(unittest.TestCase):
+    def test_gh_uses_pinned_bin_and_injects_token(self):
+        calls = []
+        orig_execvpe = luna_gh_execvpe = luna_gh.os.execvpe
+        orig_token = luna_gh.installation_token
+        try:
+            luna_gh.installation_token = lambda cfg, repo=None: {"token": "tok"}
+            luna_gh.os.execvpe = lambda file, args, env: calls.append((file, args, env))
+            rc = luna_gh.main(
+                ["gh", "pr", "list", "--repo", "rv32ima/dotfiles"],
+                {"LUNA_GH_BIN": "/nix/store/gh/bin/gh"},
+                io.StringIO(""),
+                io.StringIO(""),
+            )
+        finally:
+            luna_gh.os.execvpe = orig_execvpe
+            luna_gh.installation_token = orig_token
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 1)
+        file, args, env = calls[0]
+        self.assertEqual(file, "/nix/store/gh/bin/gh")
+        self.assertEqual(args, ["/nix/store/gh/bin/gh", "pr", "list", "--repo", "rv32ima/dotfiles"])
+        self.assertEqual(env["GH_TOKEN"], "tok")
 
 
 if __name__ == "__main__":

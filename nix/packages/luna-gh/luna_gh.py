@@ -38,6 +38,7 @@ class Config:
     key_doc: str
     openssl: str
     op: str
+    gh: str
 
     @classmethod
     def from_env(cls, env):
@@ -51,7 +52,13 @@ class Config:
             openssl=env.get("LUNA_GH_OPENSSL", "openssl"),
             # from PATH, so it's th op tht talks 2 ellie's 1p desktop app (touch id)
             op=env.get("LUNA_GH_OP", "op"),
+            # package.nix pins this 2 nixpkgs gh so PATH tricks can't steal GH_TOKEN
+            gh=env.get("LUNA_GH_BIN", "gh"),
         )
+
+
+def valid_slug(value):
+    return isinstance(value, str) and value not in (".", "..") and bool(SLUG_RE.match(value))
 
 
 def parse_repo(raw):
@@ -61,8 +68,8 @@ def parse_repo(raw):
     s = raw.strip()
     m = SCP_GITHUB_RE.match(s)
     if m:
-        return f"{m.group(1)}/{m.group(2)}"
-    if "://" in s:
+        path = f"/{m.group(1)}/{m.group(2)}"
+    elif "://" in s:
         u = urllib.parse.urlparse(s)
         if (u.hostname or "").lower() != "github.com":
             return None
@@ -84,14 +91,7 @@ def parse_repo(raw):
     owner, name = parts[0], parts[1]
     if name.endswith(".git"):
         name = name[:-4]
-    if (
-        not owner
-        or not name
-        or owner in (".", "..")
-        or name in (".", "..")
-        or not SLUG_RE.match(owner)
-        or not SLUG_RE.match(name)
-    ):
+    if not valid_slug(owner) or not valid_slug(name):
         return None
     return f"{owner}/{name}"
 
@@ -159,18 +159,19 @@ def sign_jwt(app_id, key_pem, now, openssl):
     return (signing_input + b"." + b64url(sig)).decode()
 
 
-def api(method, path, bearer, opener=urllib.request.urlopen):
-    req = urllib.request.Request(
-        API + path,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {bearer}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "luna-gh",
-        },
-    )
-    with opener(req) as resp:
+def api(method, path, bearer, data=None, opener=urllib.request.urlopen):
+    headers = {
+        "Authorization": f"Bearer {bearer}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "luna-gh",
+    }
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(API + path, data=body, method=method, headers=headers)
+    with opener(req, timeout=15) as resp:
         return json.load(resp)
 
 
@@ -185,9 +186,15 @@ def installation_token(cfg, repo=None, read_key=read_key, api=api, now=time.time
     jwt = sign_jwt(cfg.app_id, read_key(cfg), int(now()), cfg.openssl)
     target_repo = repo or cfg.repo
     if target_repo:
+        parsed = parse_repo(target_repo)
+        if not parsed or parsed != target_repo:
+            raise ValueError(f"invalid GitHub repository: {target_repo!r}")
         inst = api("GET", f"/repos/{target_repo}/installation", jwt)
         target_label = target_repo
+        repo_name = target_repo.split("/", 1)[1]
     else:
+        if not valid_slug(cfg.org):
+            raise ValueError(f"invalid GitHub org/owner: {cfg.org!r}")
         try:
             inst = api("GET", f"/orgs/{cfg.org}/installation", jwt)
         except urllib.error.HTTPError as e:
@@ -195,7 +202,12 @@ def installation_token(cfg, repo=None, read_key=read_key, api=api, now=time.time
                 raise
             inst = api("GET", f"/users/{cfg.org}/installation", jwt)
         target_label = cfg.org
-    tok = api("POST", f"/app/installations/{inst['id']}/access_tokens", jwt)
+        repo_name = None
+    post_path = f"/app/installations/{inst['id']}/access_tokens"
+    if repo_name:
+        tok = api("POST", post_path, jwt, data={"repositories": [repo_name]})
+    else:
+        tok = api("POST", post_path, jwt)
     tok["installation_id"] = inst["id"]
     tok["target"] = (inst.get("account") or {}).get("login") or target_label
     return tok
@@ -233,7 +245,7 @@ def main(argv, env, stdin, stdout):
         elif args.cmd == "gh":
             repo = extract_gh_repo(args.args) or cfg.repo or detect_git_repo()
             tok = installation_token(cfg, repo=repo)["token"]
-            os.execvpe("gh", ["gh", *args.args], {**env, "GH_TOKEN": tok})
+            os.execvpe(cfg.gh, [cfg.gh, *args.args], {**env, "GH_TOKEN": tok})
         elif args.cmd == "check":
             if args.repo:
                 repo = parse_repo(args.repo)
@@ -256,6 +268,9 @@ def main(argv, env, stdin, stdout):
     except urllib.error.HTTPError as e:
         print(f"luna-gh: github said {e.code} 4 {e.url}: {e.read()[:300].decode(errors='replace')}", file=sys.stderr)
         return 1
+    except ValueError as e:
+        print(f"luna-gh: {e}", file=sys.stderr)
+        return 2
     return 0
 
 

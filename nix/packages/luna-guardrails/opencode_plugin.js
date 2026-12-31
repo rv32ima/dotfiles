@@ -46,24 +46,47 @@ const ESCALATE_THRESHOLD = 0.8; // max(risky) >= this -> explicit ask with reaso
 // Deterministic fail-closed patterns (leave the ask untouched even if jev is
 // fooled by path tricks, arbitrary remotes, remote flakes, or destructive VCS).
 // `reason` is shown in the permission prompt; tweak wording here.
+// leading global flags before a subcommand (git -C/-c, jj -R, nix --extra-..., gh --repo)
+const GLOBAL_FLAGS = String.raw`(?:\s+-{1,2}[^\s]+(?:\s+[^-\s]\S*)*)*`;
 const UNSAFE_COMMAND_PATTERNS = [
-  { reason: "/tmp path trick (.. or wildcard)", re: /\/tmp\/\.\.(?:\/|$|\s)|\/tmp\/\*/ },
-  { reason: "push to an arbitrary remote URL", re: /\b(?:git|jj)\s+push\b[^\n]*(?:https?:\/\/|git@|ssh:\/\/)/i },
+  {
+    reason: "/tmp path trick (.. or wildcard)",
+    re: /(?:^|[^\w.-])\/(?:private\/)?tmp\/[^\s]*?(?:\.\.|\*)/,
+  },
+  {
+    reason: "push to an arbitrary remote URL",
+    re: new RegExp(
+      String.raw`\b(?:git|jj)\b${GLOBAL_FLAGS}\s+(?:git\s+)?push\b[\s\S]*?(?:https?:\/\/|git@|ssh:\/\/)`,
+      "i"
+    ),
+  },
   {
     reason: "remote branch/bookmark deletion",
-    re: /\bgit\s+push\b[^\n]*(?:--delete|\s:\S)|\bjj\s+bookmark\s+delete\b|\bgit\s+branch\s+-D\b/i,
+    re: new RegExp(
+      String.raw`(?:\bgit\b${GLOBAL_FLAGS}\s+push\b[\s\S]*?(?:--delete\b|\s:\S)|\bjj\b${GLOBAL_FLAGS}\s+bookmark\s+delete\b|\bgit\b${GLOBAL_FLAGS}\s+branch\s+(?:-D|--delete)\b)`,
+      "i"
+    ),
   },
   {
     reason: "remote nix flake (github:/git+http)",
-    re: /\bnix\s+(?:build|eval|shell|develop|flake)\b[^\n]*(?:github:|git\+https?:|https?:\/\/)/i,
+    re: new RegExp(
+      String.raw`\bnix\b${GLOBAL_FLAGS}\s+(?:build|eval|shell|develop|flake|run)\b[\s\S]*?(?:github:|git\+https?:|https?:\/\/)`,
+      "i"
+    ),
   },
   {
     reason: "gh --body-file from an external path",
-    re: /\bgh\b[^\n]*--body-file[^\n]*(?:\/tmp|\/home|\/etc|\/root|\.\.)/i,
+    re: new RegExp(
+      String.raw`\bgh\b[\s\S]*?(?:--body-file(?![\w-])|(?:^|[\s"'=])-F(?![\w-]))[\s\S]*?(?:\/(?:private\/)?tmp|\/home|\/etc|\/root|\.\.)`,
+      "i"
+    ),
   },
   {
     reason: "gh merge/close/release/secret/repo-edit/api DELETE",
-    re: /\bgh\b[^\n]*\b(?:pr\s+(?:merge|close)|release\s+create|secret\s+\w+|repo\s+(?:edit|delete)|api[^\n]*-X\s+DELETE)/i,
+    re: new RegExp(
+      String.raw`\bgh\b[\s\S]*?(?:\bpr\s+(?:merge|close)\b|\brelease\s+create\b|\bsecret\s+\w+|\brepo\s+(?:edit|delete)\b|\bapi\b[\s\S]*?(?:-X\s*DELETE\b|--method(?:\s+|=)DELETE\b))`,
+      "i"
+    ),
   },
 ];
 const DEFAULT_TIMEOUT_MS = 2500;
@@ -338,25 +361,57 @@ function loadJjWorkspaceRoots(cwd, runner = execFileSync) {
   }
 }
 
-/** Deterministic write-path check for edit actions: target must be inside workspace/allowedPaths (and not readOnlyPaths). */
-function pathAllowedForWrite(resource, { workspace, allowedPaths = [], readOnlyPaths = [] } = {}) {
-  if (typeof resource !== "string") return false;
+function normalizeEditTarget(resource, workspace) {
+  if (typeof resource !== "string") return null;
   const raw = resource.trim();
-  if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return false;
+  if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return null;
   let p;
   if (raw.startsWith("/")) {
     p = posix.normalize(raw);
   } else {
-    if (typeof workspace !== "string" || !workspace) return false;
+    if (typeof workspace !== "string" || !workspace) return null;
     p = posix.normalize(posix.join(workspace, raw));
   }
-  if (!p || p === "/" || !p.startsWith("/")) return false;
-  const inRoot = (root) => {
-    const clean = sanitizeAllowedPath(root);
-    return clean ? p === clean || p.startsWith(clean + "/") : false;
-  };
-  if (readOnlyPaths.some((root) => inRoot(root))) return false;
-  return [workspace, ...allowedPaths].filter(Boolean).some((root) => inRoot(root));
+  if (!p || p === "/" || !p.startsWith("/")) return null;
+  return p;
+}
+
+function pathInRoot(p, root) {
+  const clean = sanitizeAllowedPath(root);
+  return clean ? p === clean || p.startsWith(clean + "/") : false;
+}
+
+const BLOCKED_EDIT_PATTERNS = [
+  { reason: "edit inside opencode plugins directory", re: /(?:^|\/)\.config\/opencode\/plugins(?:\/|$)/ },
+  { reason: "edit inside .git/hooks", re: /(?:^|\/)\.git\/hooks(?:\/|$)/ },
+];
+
+/** Deterministic write-path check for edit actions: target must be inside workspace/allowedPaths (and not readOnlyPaths). */
+function pathAllowedForWrite(resource, { workspace, allowedPaths = [], readOnlyPaths = [] } = {}) {
+  const p = normalizeEditTarget(resource, workspace);
+  if (!p) return false;
+  if (readOnlyPaths.some((root) => pathInRoot(p, root))) return false;
+  if (BLOCKED_EDIT_PATTERNS.some(({ re }) => re.test(p))) return false;
+  return [workspace, ...allowedPaths].filter(Boolean).some((root) => pathInRoot(p, root));
+}
+
+/** Deterministic non-overridable blocks for edit actions (also enforced in terrarium). */
+function blockedEditReason(resources, { workspace, readOnlyPaths = [] } = {}) {
+  for (const r of resources) {
+    if (typeof r !== "string") continue;
+    const raw = r.trim();
+    const normalized = normalizeEditTarget(r, workspace);
+    const candidates = normalized && normalized !== raw ? [normalized, raw] : [raw];
+    for (const cand of candidates) {
+      for (const { reason, re } of BLOCKED_EDIT_PATTERNS) {
+        if (re.test(cand)) return reason;
+      }
+    }
+    if (normalized && readOnlyPaths.some((root) => pathInRoot(normalized, root))) {
+      return "edit inside a read-only share";
+    }
+  }
+  return undefined;
 }
 
 const SENSITIVE_EDIT_RE =
@@ -372,12 +427,15 @@ function isTerrariumEnv(manifestPath = EXTRA_SHARES_MANIFEST) {
 
 /**
  * Edit gating: inside luna-sandbox (the terrarium) the VM is the isolation
- * boundary, so every edit is fine — no jev call, no path/sensitive checks.
+ * boundary, so normal edits are fine — no jev call, no path/sensitive checks —
+ * EXCEPT deterministic blocks for opencode's own plugins dir, .git/hooks, and
+ * read-only shares (which must also hold inside the terrarium).
  * On the host, require an allowed non-readOnly write path and skip sensitive
  * files (.env, keys, secrets, .git/config).
  */
 function shouldAutoAllowEdit(resources, { terrarium = false, workspace, allowedPaths = [], readOnlyPaths = [] } = {}) {
   if (!Array.isArray(resources) || resources.length === 0) return false;
+  if (blockedEditReason(resources, { workspace, readOnlyPaths })) return false;
   if (terrarium) return true;
   return (
     resources.every((r) => pathAllowedForWrite(r, { workspace, allowedPaths, readOnlyPaths })) &&
@@ -385,11 +443,16 @@ function shouldAutoAllowEdit(resources, { terrarium = false, workspace, allowedP
   );
 }
 
+function normalizeCommandText(text) {
+  return text.replace(/\\\r?\n/g, " ").replace(/\r/g, "");
+}
+
 function unsafePatternReason(resources) {
   for (const r of resources) {
     if (typeof r !== "string") continue;
+    const normalized = normalizeCommandText(r);
     for (const { reason, re } of UNSAFE_COMMAND_PATTERNS) {
-      if (re.test(r)) return reason;
+      if (re.test(normalized) || (normalized !== r && re.test(r))) return reason;
     }
   }
   return undefined;
@@ -565,9 +628,27 @@ export default {
       }
 
       if (event.action === "edit") {
+        const workspaceDir = ctx.location?.directory;
+        const blocked = blockedEditReason(resources, {
+          workspace: workspaceDir,
+          readOnlyPaths: allowedInfo.readOnlyPaths,
+        });
+        if (blocked) {
+          event.message = `luna guard: needs confirmation — ${blocked}.`;
+          console.log(`[luna.guardrails] edit -> ask (pattern: ${blocked})`);
+          void recordAudit({
+            at: new Date().toISOString(),
+            action: "edit",
+            effect: "ask",
+            probabilities: {},
+            model: "deterministic-edit-path",
+            latencyMs: 0,
+          });
+          return;
+        }
         const editOk = shouldAutoAllowEdit(resources, {
           terrarium,
-          workspace: ctx.location?.directory,
+          workspace: workspaceDir,
           allowedPaths: allowedInfo.allowedPaths,
           readOnlyPaths: allowedInfo.readOnlyPaths,
         });
@@ -693,10 +774,14 @@ export {
   parseJjWorkspaceList,
   loadJjWorkspaceRoots,
   sanitizeAllowedPath,
+  normalizeEditTarget,
+  pathInRoot,
   pathAllowedForWrite,
+  blockedEditReason,
   isSensitiveEditPath,
   isTerrariumEnv,
   shouldAutoAllowEdit,
+  normalizeCommandText,
   hasUnsafePattern,
   unsafePatternReason,
 };

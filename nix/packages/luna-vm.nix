@@ -29,6 +29,7 @@ writers.writePython3Bin "luna-vm"
     import signal
     import socket
     import sqlite3
+    import stat
     import subprocess
     import sys
     import tempfile
@@ -335,7 +336,7 @@ writers.writePython3Bin "luna-vm"
 
 
     def quote_in_bash_c(arg):
-        """Quote a single argument for placement inside microvm-run's single-quoted `bash -c '...'`."""
+        """Quote a single argument for placement inside microvm-run's outer single-quoted `bash -c '...'`."""
         return shlex.quote(arg).replace("'", "'\\'" + "'")
 
 
@@ -369,6 +370,10 @@ writers.writePython3Bin "luna-vm"
                 primary_name, primary_email = detect_vcs_identity(home)
             if not (primary_name and primary_email):
                 primary_name, primary_email = "luna", "362112044+luna-t4t[bot]@users.noreply.github.com"
+
+        for label, value in (("user.name", primary_name), ("user.email", primary_email)):
+            if any(ch in value for ch in ("\r", "\n", "\0")):
+                sys.exit(f"luna-vm: refusing unsupported control characters in VCS identity {label}: {value!r}")
 
         with open(os.path.join(meta_dir, "gitconfig"), "w", encoding="utf-8") as f:
             f.write("[user]\n")
@@ -1125,7 +1130,7 @@ writers.writePython3Bin "luna-vm"
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
-            "-o", f"ProxyCommand={SOCAT} STDIO UNIX-CONNECT:{ssh_sock}",
+            "-o", f"ProxyCommand={shlex.quote(SOCAT)} STDIO UNIX-CONNECT:{shlex.quote(ssh_sock)}",
         ]
 
 
@@ -1160,6 +1165,18 @@ writers.writePython3Bin "luna-vm"
         return None
 
 
+    def is_safe_runtime_dir(path):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        return (
+            stat.S_ISDIR(st.st_mode)
+            and st.st_uid == os.getuid()
+            and (st.st_mode & 0o077) == 0
+        )
+
+
     def find_running_runtime_dir(state_dir):
         state = load_running_state(state_dir)
         if state:
@@ -1179,10 +1196,15 @@ writers.writePython3Bin "luna-vm"
         for name in os.listdir(tmpdir):
             if name.startswith(("luna-vm.", "luna-vm-remote.")):
                 cand = os.path.join(tmpdir, name)
+                if not is_safe_runtime_dir(cand):
+                    continue
                 sock = os.path.join(cand, "ssh.sock")
                 key = os.path.join(cand, "id_ed25519")
-                if os.path.exists(sock) and os.path.isfile(key):
-                    candidates.append((os.path.getmtime(sock), cand))
+                try:
+                    if os.path.exists(sock) and os.path.isfile(key):
+                        candidates.append((os.path.getmtime(sock), cand))
+                except OSError:
+                    continue
         if candidates:
             candidates.sort(reverse=True)
             return candidates[0][1]
@@ -1203,7 +1225,7 @@ writers.writePython3Bin "luna-vm"
             "  StrictHostKeyChecking no\n"
             "  UserKnownHostsFile /dev/null\n"
             "  LogLevel ERROR\n"
-            f"  ProxyCommand {SOCAT} STDIO UNIX-CONNECT:{ssh_sock}\n"
+            f"  ProxyCommand {shlex.quote(SOCAT)} STDIO UNIX-CONNECT:{shlex.quote(ssh_sock)}\n"
         )
         tmp_path = cfg_path + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -1491,7 +1513,7 @@ writers.writePython3Bin "luna-vm"
                 if icm_bin:
                     icm_log = open(os.path.join(runtime_dir, "icm-bridge.log"), "wb")
                     icm_proc = subprocess.Popen(
-                        [SOCAT, f"UNIX-LISTEN:{icm_host_sock},mode=0600,fork", f"EXEC:{icm_bin} serve"],
+                        [SOCAT, f"UNIX-LISTEN:{icm_host_sock},mode=0600,fork,max-children=16", f"EXEC:{icm_bin} serve"],
                         stdin=subprocess.DEVNULL,
                         stdout=icm_log,
                         stderr=subprocess.STDOUT,
@@ -1516,7 +1538,7 @@ writers.writePython3Bin "luna-vm"
                     metrics_proc = subprocess.Popen(
                         [
                             SOCAT,
-                            f"UNIX-LISTEN:{metrics_host_sock},mode=0600,fork",
+                            f"UNIX-LISTEN:{metrics_host_sock},mode=0600,fork,max-children=16",
                             f"OPENSSL:{metrics_host}:{metrics_port},cafile={CA_BUNDLE},snihost={metrics_host}",
                         ],
                         stdin=subprocess.DEVNULL,
@@ -1633,12 +1655,28 @@ writers.writePython3Bin "luna-vm"
             runner_script = os.path.join(runtime_dir, "run-vm")
             with open(MICROVM_RUN, "r", encoding="utf-8") as f:
                 runner_text = f.read()
+            raw_q = "'\\'" + "'"
             runner_text = (
-                runner_text.replace("/var/empty/luna-vm-persist.img", persist_img)
-                .replace("/var/empty/luna-vm-workspace", runner_workspace)
-                .replace("/var/empty/luna-vm-meta", meta_dir)
-                .replace("/var/empty/luna-vm-memory", runner_memory)
-                .replace("virtio-serial,stdio", f"virtio-serial,logFilePath={runtime_dir}/console.log")
+                runner_text.replace(
+                    raw_q + "virtio-blk,path=/var/empty/luna-vm-persist.img" + raw_q,
+                    quote_in_bash_c(f"virtio-blk,path={persist_img}"),
+                )
+                .replace(
+                    raw_q + "virtio-fs,sharedDir=/var/empty/luna-vm-workspace,mountTag=workspace" + raw_q,
+                    quote_in_bash_c(f"virtio-fs,sharedDir={runner_workspace},mountTag=workspace"),
+                )
+                .replace(
+                    raw_q + "virtio-fs,sharedDir=/var/empty/luna-vm-meta,mountTag=lunameta" + raw_q,
+                    quote_in_bash_c(f"virtio-fs,sharedDir={meta_dir},mountTag=lunameta"),
+                )
+                .replace(
+                    raw_q + "virtio-fs,sharedDir=/var/empty/luna-vm-memory,mountTag=lunamemory" + raw_q,
+                    quote_in_bash_c(f"virtio-fs,sharedDir={runner_memory},mountTag=lunamemory"),
+                )
+                .replace(
+                    "virtio-serial,stdio",
+                    quote_in_bash_c(f"virtio-serial,logFilePath={runtime_dir}/console.log"),
+                )
             )
             if is_remote:
                 before_net = runner_text

@@ -44,34 +44,17 @@
     nix.settings.always-allow-substitutes = true;
     nix.buildMachines = [
       {
-        hostName = "peer2peer";
+        hostName = "nix-builder.tail09d5b.ts.net";
         system = "x86_64-linux";
-        maxJobs = 24;
+        maxJobs = 12;
         speedFactor = 10;
         sshUser = "nix";
         sshKey = "/etc/nix/builder_ed25519";
         protocol = "ssh";
-        publicHostKey = "c3NoLWVkMjU1MTkgQUFBQUMzTnphQzFsWkRJMU5URTVBQUFBSVB6NTRIamtCZVpMWVBRTXJJYUt4bDVVbUlQY05iSGg4TDNrTm1JZ2lWUng=";
         supportedFeatures = [
-          "kvm"
           "benchmark"
           "big-parallel"
-        ];
-        mandatoryFeatures = [ ];
-      }
-      {
-        hostName = "psychoboost";
-        system = "x86_64-linux";
-        maxJobs = 32;
-        speedFactor = 10;
-        sshUser = "nix";
-        sshKey = "/etc/nix/builder_ed25519";
-        protocol = "ssh";
-        publicHostKey = "c3NoLWVkMjU1MTkgQUFBQUMzTnphQzFsWkRJMU5URTVBQUFBSU9RUDVkVW9LVUxzRHBpSTczb1phYm55MmhiMEN4dzM3UWZubmg3cE04UVU=";
-        supportedFeatures = [
-          "kvm"
-          "benchmark"
-          "big-parallel"
+          "nixos-test"
         ];
         mandatoryFeatures = [ ];
       }
