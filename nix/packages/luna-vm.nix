@@ -47,6 +47,7 @@ writers.writePython3Bin "luna-vm"
     REMOTE_OPENCODE_PORT = 4096
     REMOTE_PROXY_DEFAULT_ALLOW = {
         "api.anthropic.com": False,
+        "api.typesafe.ai": False,
         "llm.tail09d5b.ts.net": True,
         "cache.nixos.org": False,
         "cache.t4t.net": True,
@@ -475,10 +476,22 @@ writers.writePython3Bin "luna-vm"
     def is_blocked_proxy_ip(ip, allow_private):
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
             ip = ip.ipv4_mapped
-        if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        if (
+            ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_unspecified
+            or ip.is_reserved
+        ):
             return True
-        if allow_private:
-            return False
+        if isinstance(ip, ipaddress.IPv4Address):
+            if ip in ipaddress.ip_network("0.0.0.0/8"):
+                return True
+            if allow_private and ip in ipaddress.ip_network("100.64.0.0/10"):
+                return False
+        if isinstance(ip, ipaddress.IPv6Address) and allow_private:
+            if ip in ipaddress.ip_network("fd7a:115c:a1e0::/48"):
+                return False
         return not ip.is_global
 
 
@@ -505,20 +518,19 @@ writers.writePython3Bin "luna-vm"
 
         try:
             header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
-        except Exception:
-            await send_error(400, "Bad Request")
-            return
-        try:
             first = header.decode("latin-1").split("\r\n", 1)[0]
+            if "\r" in first or "\n" in first:
+                raise ValueError("bad request line")
             method, target, _version = first.split(" ", 2)
         except Exception:
             await send_error(400, "Bad Request")
             return
         if method != "CONNECT":
-            proxy_log(log_path, f"DENY method={method} target={target!r}")
+            proxy_log(log_path, f"DENY method={method!r} target={target!r}")
             await send_error(405, "Method Not Allowed")
             return
         host = ""
+        sep = ""
         port_s = ""
         if target.startswith("["):
             host, sep, rest = target[1:].partition("]")
@@ -526,12 +538,8 @@ writers.writePython3Bin "luna-vm"
                 port_s = rest[1:]
         else:
             host, sep, port_s = target.rpartition(":")
-        try:
-            port = int(port_s)
-        except ValueError:
-            port = 0
         host = host.lower().rstrip(".")
-        if not sep or not host or port != 443:
+        if not sep or not host or port_s != "443":
             proxy_log(log_path, f"DENY target={target!r}")
             await send_error(403, "Forbidden")
             return
@@ -541,14 +549,17 @@ writers.writePython3Bin "luna-vm"
         except ValueError:
             is_ip_literal = False
         if is_ip_literal or host not in allow:
-            proxy_log(log_path, f"DENY host={host} port={port}")
+            proxy_log(log_path, f"DENY host={host!r} port={port_s!r}")
             await send_error(403, "Forbidden")
             return
         allow_private = bool(allow.get(host))
+        loop = asyncio.get_running_loop()
         try:
-            infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            infos = await asyncio.wait_for(
+                loop.getaddrinfo(host, 443, type=socket.SOCK_STREAM), timeout=10
+            )
         except Exception as exc:
-            proxy_log(log_path, f"DENY host={host} resolve-failed {exc}")
+            proxy_log(log_path, f"DENY host={host!r} resolve-failed {exc}")
             await send_error(502, "Bad Gateway")
             return
         candidates = []
@@ -558,26 +569,30 @@ writers.writePython3Bin "luna-vm"
             except ValueError:
                 continue
             if is_blocked_proxy_ip(ip, allow_private):
-                proxy_log(log_path, f"DENY host={host} blocked-ip={ip}")
+                proxy_log(log_path, f"DENY host={host!r} blocked-ip={ip}")
                 await send_error(403, "Forbidden")
                 return
             candidates.append(sockaddr)
         if not candidates:
-            proxy_log(log_path, f"DENY host={host} no-addrs")
+            proxy_log(log_path, f"DENY host={host!r} no-addrs")
             await send_error(502, "Bad Gateway")
             return
         target_reader = None
         target_writer = None
+        connect_deadline = loop.time() + 10
         for sockaddr in candidates:
+            remaining = connect_deadline - loop.time()
+            if remaining <= 0:
+                break
             try:
                 target_reader, target_writer = await asyncio.wait_for(
-                    asyncio.open_connection(sockaddr[0], port), timeout=10
+                    asyncio.open_connection(sockaddr[0], 443), timeout=remaining
                 )
                 break
             except Exception:
                 continue
         if target_writer is None:
-            proxy_log(log_path, f"DENY host={host} connect-failed")
+            proxy_log(log_path, f"DENY host={host!r} connect-failed")
             await send_error(502, "Bad Gateway")
             return
         try:
@@ -590,28 +605,43 @@ writers.writePython3Bin "luna-vm"
             except Exception:
                 pass
             return
-        proxy_log(log_path, f"ALLOW host={host} port={port}")
+        proxy_log(log_path, f"ALLOW host={host!r} port={port_s!r}")
 
         async def pipe(src, dst):
             try:
                 while True:
                     data = await src.read(65536)
                     if not data:
-                        break
+                        try:
+                            if dst.can_write_eof():
+                                dst.write_eof()
+                        except Exception:
+                            pass
+                        return True
                     dst.write(data)
                     await dst.drain()
             except Exception:
-                pass
-            finally:
-                try:
-                    if dst.can_write_eof():
-                        dst.write_eof()
-                except Exception:
-                    pass
+                return False
 
+        t1 = asyncio.create_task(pipe(reader, target_writer))
+        t2 = asyncio.create_task(pipe(target_reader, writer))
+        pending = {t1, t2}
         try:
-            await asyncio.gather(pipe(reader, target_writer), pipe(target_reader, writer))
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                failed = False
+                for t in done:
+                    if t.cancelled() or t.exception() is not None or t.result() is False:
+                        failed = True
+                if failed:
+                    for t in pending:
+                        t.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    break
         finally:
+            for t in (t1, t2):
+                if not t.done():
+                    t.cancel()
             for w in (target_writer, writer):
                 try:
                     w.close()
@@ -620,15 +650,23 @@ writers.writePython3Bin "luna-vm"
                     pass
 
 
-    def run_proxy(port, allow_file, log_path):
+    def run_proxy(port, allow_file, log_path, ready_file=""):
         with open(allow_file, "r", encoding="utf-8") as f:
             allow = json.load(f)
+        sem = asyncio.Semaphore(64)
 
         async def main_loop():
             async def handle(r, w):
-                await handle_proxy_client(r, w, allow, log_path)
+                async with sem:
+                    await handle_proxy_client(r, w, allow, log_path)
 
             server = await asyncio.start_server(handle, "127.0.0.1", port, limit=65536)
+            if ready_file:
+                actual_port = server.sockets[0].getsockname()[1]
+                tmp = ready_file + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(str(actual_port) + "\n")
+                os.replace(tmp, ready_file)
             async with server:
                 await server.serve_forever()
 
@@ -651,8 +689,11 @@ writers.writePython3Bin "luna-vm"
                     pw = ""
             if not pw:
                 pw = secrets.token_urlsafe(32)
-        with open(pw_file, "w", encoding="utf-8") as f:
-            f.write(pw + "\n")
+        fd = os.open(pw_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (pw + "\n").encode())
+        finally:
+            os.close(fd)
         os.chmod(pw_file, 0o600)
         return pw, pw_file
 
@@ -729,7 +770,7 @@ writers.writePython3Bin "luna-vm"
                     auth = json.load(f)
                 if isinstance(auth, dict):
                     allowed = {
-                        k: v for k, v in auth.items() if k in ("anthropic", "opencode", "typesafe", "google")
+                        k: v for k, v in auth.items() if k in ("anthropic", "opencode", "typesafe")
                     }
                     if allowed:
                         dst = os.path.join(meta_dir, "opencode-auth.json")
@@ -773,7 +814,12 @@ writers.writePython3Bin "luna-vm"
         project_slug = workdir.replace("/", "-")
         mem_dir = os.path.join(home, ".claude", "projects", project_slug, "memory")
         if os.path.isdir(mem_dir):
-            shutil.copytree(mem_dir, os.path.join(meta_dir, "memory-snapshot"), symlinks=False)
+            shutil.copytree(
+                mem_dir,
+                os.path.join(meta_dir, "memory-snapshot"),
+                symlinks=True,
+                ignore_dangling_symlinks=True,
+            )
 
 
     SYNC_CMD = r"""
@@ -1000,9 +1046,13 @@ writers.writePython3Bin "luna-vm"
       printf '%s\n' '[embeddings]' 'enabled = true' "" '[extraction.summarizer]' 'provider = "auto"' > ~/.config/icm/config.toml
       if [ -r /run/luna-meta/opencode-auth.json ]; then
         install -Dm600 /run/luna-meta/opencode-auth.json ~/.local/share/opencode/auth.json
+      else
+        rm -f ~/.local/share/opencode/auth.json
       fi
       if [ -r /run/luna-meta/halogen-api-key ]; then
         install -Dm600 /run/luna-meta/halogen-api-key ~/.config/halogen/api-key
+      else
+        rm -f ~/.config/halogen/api-key
       fi
       oc_json="$HOME/.config/opencode/opencode.json"
       existing=$(cat "$oc_json" 2>/dev/null || echo "{}")
@@ -1308,9 +1358,12 @@ writers.writePython3Bin "luna-vm"
         def report_ready(msg):
             if ready_file:
                 tmp = ready_file + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    f.write(msg + "\n")
-                os.replace(tmp, ready_file)
+                try:
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write(msg + "\n")
+                    os.replace(tmp, ready_file)
+                except OSError:
+                    pass
 
         lock_fd = open(lock_file, "w")
         try:
@@ -1339,7 +1392,11 @@ writers.writePython3Bin "luna-vm"
         vm_proc = None
         icm_proc = None
         metrics_proc = None
+        proxy_proc = None
         bridge_proc = None
+        proxy_port = 0
+        opencode_host_port = 0
+        opencode_password_file = ""
         shutting_down = False
         ssh_opts = make_ssh_opts(ssh_sock, ssh_key)
 
@@ -1351,10 +1408,18 @@ writers.writePython3Bin "luna-vm"
             terminate_proc(bridge_proc, timeout=3)
             terminate_proc(metrics_proc, timeout=3)
             terminate_proc(icm_proc, timeout=3)
+            terminate_proc(proxy_proc, timeout=3)
             if vm_proc is not None and vm_proc.poll() is None:
                 if os.path.exists(ssh_sock):
                     subprocess.run(
-                        [SSH, *ssh_opts, "-o", "ConnectTimeout=2", "luna@localhost", "sudo poweroff"],
+                        [
+                            SSH,
+                            *ssh_opts,
+                            "-o",
+                            "ConnectTimeout=2",
+                            "luna@localhost",
+                            "sudo /run/current-system/sw/bin/poweroff",
+                        ],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
@@ -1363,7 +1428,12 @@ writers.writePython3Bin "luna-vm"
                         break
                     time.sleep(0.2)
                 terminate_proc(vm_proc, timeout=5)
-            for path in (runtime_marker, state_file, ssh_cfg_file):
+            for path in (
+                runtime_marker,
+                state_file,
+                os.path.join(state_dir, "ssh_config"),
+                os.path.join(state_dir, "ssh_config-remote"),
+            ):
                 if os.path.isfile(path):
                     try:
                         with open(path, "r", encoding="utf-8") as f:
@@ -1454,38 +1524,44 @@ writers.writePython3Bin "luna-vm"
                 allow_path = os.path.join(runtime_dir, "proxy-allow.json")
                 with open(allow_path, "w", encoding="utf-8") as f:
                     json.dump(allow, f)
-                proxy_port = find_free_port()
-                proxy_logf = open(proxy_log_path, "wb")
+                proxy_ready_file = os.path.join(runtime_dir, "proxy.ready")
+                proxy_logf = open(proxy_log_path, "ab")
                 proxy_proc = subprocess.Popen(
-                    [sys.executable, sys.argv[0], "--_proxy", str(proxy_port), allow_path, proxy_log_path],
+                    [
+                        sys.executable,
+                        sys.argv[0],
+                        "--_proxy",
+                        "0",
+                        allow_path,
+                        proxy_log_path,
+                        proxy_ready_file,
+                    ],
                     stdin=subprocess.DEVNULL,
                     stdout=proxy_logf,
                     stderr=subprocess.STDOUT,
                 )
                 proxy_logf.close()
                 proxy_ok = False
-                for _ in range(50):
+                for _ in range(80):
                     if proxy_proc.poll() is not None:
                         break
-                    try:
-                        socket.create_connection(("127.0.0.1", proxy_port), 0.2).close()
-                        proxy_ok = True
-                        break
-                    except OSError:
-                        time.sleep(0.1)
-                if not proxy_ok:
+                    if os.path.isfile(proxy_ready_file):
+                        try:
+                            with open(proxy_ready_file, "r", encoding="utf-8") as f:
+                                proxy_port = int(f.read().strip())
+                            proxy_ok = True
+                            break
+                        except (OSError, ValueError):
+                            pass
+                    time.sleep(0.1)
+                if not proxy_ok or proxy_port <= 0:
                     msg = "luna-vm: remote egress proxy failed to start"
                     report_ready(f"err:{msg}")
                     sys.exit(msg)
-                env_host_port = os.environ.get("LUNA_VM_REMOTE_OPENCODE_PORT", "").strip()
-                opencode_host_port = int(env_host_port) if env_host_port else find_free_port()
                 bridge_forward_opts += [
                     "-R",
                     f"127.0.0.1:{PROXY_GUEST_PORT}:127.0.0.1:{proxy_port}",
-                    "-L",
-                    f"127.0.0.1:{opencode_host_port}:127.0.0.1:{REMOTE_OPENCODE_PORT}",
                 ]
-
             if icm_forward:
                 bridge_forward_opts += ["-R", f"{ICM_GUEST_SOCK}:{icm_host_sock}"]
             if metrics_forward:
@@ -1547,11 +1623,16 @@ writers.writePython3Bin "luna-vm"
                 .replace("virtio-serial,stdio", f"virtio-serial,logFilePath={runtime_dir}/console.log")
             )
             if is_remote:
+                before_net = runner_text
                 runner_text = re.sub(
                     r"--device \x27\\\x27\x27virtio-net[^\x27]*\x27\\\x27\x27\s*",
                     "",
                     runner_text,
                 )
+                if runner_text == before_net or "virtio-net" in runner_text:
+                    msg = "luna-vm: failed to strip virtio-net from remote runner; refusing to boot"
+                    report_ready(f"err:{msg}")
+                    sys.exit(msg)
             extra_vfkit_devices = [
                 f"--device {quote_in_bash_c(f'virtio-vsock,port=2222,socketURL={ssh_sock},connect')}",
             ]
@@ -1625,10 +1706,18 @@ writers.writePython3Bin "luna-vm"
                 report_ready(f"err:{msg}")
                 sys.exit(msg)
 
+            if is_remote:
+                env_host_port = os.environ.get("LUNA_VM_REMOTE_OPENCODE_PORT", "").strip()
+                opencode_host_port = int(env_host_port) if env_host_port else find_free_port()
+                bridge_forward_opts += [
+                    "-L",
+                    f"127.0.0.1:{opencode_host_port}:127.0.0.1:{REMOTE_OPENCODE_PORT}",
+                ]
+
             def start_bridge():
                 if not bridge_forward_opts:
                     return None
-                bridge_log = open(os.path.join(runtime_dir, "ssh-bridge.log"), "wb")
+                bridge_log = open(os.path.join(runtime_dir, "ssh-bridge.log"), "ab")
                 proc = subprocess.Popen(
                     [
                         SSH,
@@ -1658,8 +1747,19 @@ writers.writePython3Bin "luna-vm"
                 )
 
             if is_remote:
-                time.sleep(0.5)
-                if bridge_proc is None or bridge_proc.poll() is not None:
+                bridge_ready = False
+                bridge_deadline = time.time() + 5
+                while time.time() < bridge_deadline:
+                    if bridge_proc is None or bridge_proc.poll() is not None:
+                        break
+                    try:
+                        probe = socket.create_connection(("127.0.0.1", opencode_host_port), 0.2)
+                        probe.close()
+                        bridge_ready = True
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                if not bridge_ready:
                     bridge_err = ""
                     bpath = os.path.join(runtime_dir, "ssh-bridge.log")
                     if os.path.isfile(bpath):
@@ -1684,11 +1784,16 @@ writers.writePython3Bin "luna-vm"
                         msg = "luna-vm: remote workspace copy already exists at /persist/workspace; pass --fresh to replace it"
                         report_ready(f"err:{msg}")
                         sys.exit(msg)
-                tar_proc = subprocess.Popen(
-                    ["tar", "-C", workdir, "-cf", "-", "."],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
+                tar_env = dict(os.environ)
+                tar_env["COPYFILE_DISABLE"] = "1"
+                tar_stderr_path = os.path.join(runtime_dir, "tar-stderr.log")
+                with open(tar_stderr_path, "wb") as tar_stderr_f:
+                    tar_proc = subprocess.Popen(
+                        ["tar", "--no-xattrs", "--no-mac-metadata", "-C", workdir, "-cf", "-", "."],
+                        stdout=subprocess.PIPE,
+                        stderr=tar_stderr_f,
+                        env=tar_env,
+                    )
                 extract = subprocess.run(
                     [SSH, *ssh_opts, "luna@localhost", "tar -C /workspace -xf -"],
                     stdin=tar_proc.stdout,
@@ -1697,8 +1802,12 @@ writers.writePython3Bin "luna-vm"
                     text=True,
                 )
                 tar_proc.stdout.close()
-                tar_stderr = tar_proc.stderr.read().decode(errors="replace") if tar_proc.stderr else ""
                 tar_rc = tar_proc.wait()
+                try:
+                    with open(tar_stderr_path, "r", encoding="utf-8", errors="replace") as f:
+                        tar_stderr = f.read()
+                except OSError:
+                    tar_stderr = ""
                 if tar_rc != 0 or extract.returncode != 0:
                     msg = f"luna-vm: remote workspace copy failed (tar {tar_rc}, extract {extract.returncode}): {tar_stderr}{extract.stdout}"
                     report_ready(f"err:{msg}")
@@ -1708,7 +1817,11 @@ writers.writePython3Bin "luna-vm"
                     msg = f"luna-vm: remote guest sync failed:\n{sync_res.stdout}"
                     report_ready(f"err:{msg}")
                     sys.exit(msg)
-                guest_run("[ -r /run/luna-meta/env ] && . /run/luna-meta/env; timeout 60 /run/current-system/sw/bin/icm recall warmup --limit 1 >/dev/null 2>&1 || true")
+                guest_run(
+                    "[ -r /run/luna-meta/env ] && . /run/luna-meta/env; "
+                    "nohup setsid timeout 180 /run/current-system/sw/bin/icm recall warmup --limit 1 "
+                    ">/tmp/icm-warmup.log 2>&1 < /dev/null &"
+                )
                 serve_cmd = (
                     "export PATH=/run/current-system/sw/bin:$PATH:/usr/bin:/bin; "
                     "cd /workspace; "
@@ -1719,20 +1832,34 @@ writers.writePython3Bin "luna-vm"
                     + str(REMOTE_OPENCODE_PORT)
                     + " > /tmp/opencode-serve.log 2>&1 < /dev/null & pid=$!; echo $pid > /tmp/opencode-serve.pid"
                 )
-                guest_run(serve_cmd)
+                serve_res = guest_run(serve_cmd)
+                if serve_res.returncode != 0:
+                    msg = f"luna-vm: failed to launch opencode serve:\n{serve_res.stdout}"
+                    report_ready(f"err:{msg}")
+                    sys.exit(msg)
                 ready_opencode = False
+                unauth_opencode = False
                 deadline = time.time() + 30
                 while time.time() < deadline:
                     try:
                         conn = http.client.HTTPConnection("127.0.0.1", opencode_host_port, timeout=1)
-                        conn.request("GET", "/")
+                        conn.request("GET", "/api/session")
                         resp = conn.getresponse()
+                        status = resp.status
                         resp.read(1)
                         conn.close()
-                        ready_opencode = True
-                        break
+                        if status == 401:
+                            ready_opencode = True
+                            break
+                        if status == 200:
+                            unauth_opencode = True
+                            break
                     except Exception:
                         time.sleep(0.2)
+                if unauth_opencode:
+                    msg = "luna-vm: opencode serve came up without password auth; refusing"
+                    report_ready(f"err:{msg}")
+                    sys.exit(msg)
                 if not ready_opencode:
                     log_res = guest_run("tail -40 /tmp/opencode-serve.log 2>/dev/null")
                     msg = f"luna-vm: opencode serve did not come up:\n{log_res.stdout}"
@@ -1775,6 +1902,9 @@ writers.writePython3Bin "luna-vm"
 
             if daemon:
                 while vm_proc.poll() is None:
+                    if proxy_proc is not None and proxy_proc.poll() is not None:
+                        print("luna-vm: remote egress proxy exited; shutting down", file=sys.stderr)
+                        break
                     if bridge_forward_opts and (bridge_proc is None or bridge_proc.poll() is not None):
                         bridge_proc = start_bridge()
                     time.sleep(1.0)
@@ -1844,7 +1974,8 @@ writers.writePython3Bin "luna-vm"
             )
 
         try:
-            for _ in range(300):
+            wait_loops = 900 if profile == "remote" else 300
+            for _ in range(wait_loops):
                 if os.path.isfile(ready_file):
                     with open(ready_file, "r", encoding="utf-8") as f:
                         status = f.read().strip()
@@ -1912,9 +2043,9 @@ writers.writePython3Bin "luna-vm"
 
     def main():
         if len(sys.argv) >= 2 and sys.argv[1] == "--_proxy":
-            if len(sys.argv) != 5:
-                sys.exit("luna-vm: --_proxy requires port allowlist log")
-            run_proxy(int(sys.argv[2]), sys.argv[3], sys.argv[4])
+            if len(sys.argv) != 6:
+                sys.exit("luna-vm: --_proxy requires port allowlist log ready_file")
+            run_proxy(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5])
             sys.exit(0)
 
         (

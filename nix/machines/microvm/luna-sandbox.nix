@@ -263,6 +263,7 @@
       wantedBy = [ "multi-user.target" ];
       before = [
         "sshd.service"
+        "nix-daemon.socket"
         "nix-daemon.service"
       ];
       after = [ "local-fs.target" ];
@@ -272,6 +273,7 @@
           "/persist"
         ];
         ConditionPathExists = "/run/luna-meta/remote-mode";
+        OnFailure = [ "poweroff.target" ];
       };
       serviceConfig = {
         Type = "oneshot";
@@ -279,23 +281,28 @@
       };
       script = ''
         set -eu
-        ${pkgs.util-linux}/bin/umount /workspace || true
+        if ${pkgs.util-linux}/bin/mountpoint -q /workspace; then
+          ${pkgs.util-linux}/bin/umount /workspace
+        fi
         ${pkgs.coreutils}/bin/mkdir -p /persist/workspace
         ${pkgs.coreutils}/bin/chown luna:users /persist/workspace
         ${pkgs.util-linux}/bin/mount --bind /persist/workspace /workspace
-        ${pkgs.util-linux}/bin/umount /run/luna-memory || true
+        if ${pkgs.util-linux}/bin/mountpoint -q /run/luna-memory; then
+          ${pkgs.util-linux}/bin/umount /run/luna-memory
+        fi
         ${pkgs.gnused}/bin/sed -i 's/^\(wheel:[^:]*:[^:]*:\).*/\1/' /etc/group
         cat > /etc/sudoers <<'EOF'
         luna ALL=(root) NOPASSWD: /run/current-system/sw/bin/poweroff ""
         EOF
         ${pkgs.coreutils}/bin/chmod 440 /etc/sudoers
-        ${pkgs.coreutils}/bin/mkdir -p /run/systemd/system/nix-daemon.service.d
+        ${pkgs.coreutils}/bin/mkdir -p /run/systemd/system/nix-daemon.service.d /run/systemd/system/nix-daemon@.service.d
         cat > /run/systemd/system/nix-daemon.service.d/10-remote-proxy.conf <<'EOF'
         [Service]
         Environment="HTTP_PROXY=http://127.0.0.1:18080" "http_proxy=http://127.0.0.1:18080" "HTTPS_PROXY=http://127.0.0.1:18080" "https_proxy=http://127.0.0.1:18080" "NO_PROXY=127.0.0.1,localhost,::1" "no_proxy=127.0.0.1,localhost,::1"
         EOF
+        ${pkgs.coreutils}/bin/cp /run/systemd/system/nix-daemon.service.d/10-remote-proxy.conf /run/systemd/system/nix-daemon@.service.d/10-remote-proxy.conf
         ${pkgs.systemd}/bin/systemctl daemon-reload
-        ${pkgs.systemd}/bin/systemctl try-restart nix-daemon.service || true
+        ${pkgs.systemd}/bin/systemctl try-restart nix-daemon.socket || true
       '';
     };
 
