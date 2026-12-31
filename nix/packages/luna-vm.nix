@@ -527,7 +527,7 @@ writers.writePython3Bin "luna-vm"
         existing=$(cat "$oc_json" 2>/dev/null || echo "{}")
         [ -n "$existing" ] || existing="{}"
         printf '%s\n' "$existing" | jq --arg cmd "$icm_proxy" \
-          '.mcp = ((.mcp // {}) | .servers = ((.servers // {}) + { icm: { type: "local", command: [$cmd] } }))' \
+          '.mcp = ((.mcp // {}) | .servers = ((.servers // {}) + { icm: { type: "local", protocol: "legacy", command: [$cmd] } }))' \
           > "$oc_json.tmp" && mv -f "$oc_json.tmp" "$oc_json"
       fi
       # install herdr integrations idempotently (after copying gemini-config nd codex hooks so nothing gets clobbered)

@@ -16,6 +16,7 @@ let
 
   icmOpencodeEntry = {
     type = "local";
+    protocol = "legacy";
     command = [
       icmBin
       "serve"

@@ -4,6 +4,9 @@ import { execFile } from "node:child_process";
 
 const LINT_BIN = "@LUNA_VOICE_LINT@";
 const MARKER = "luna voice ";
+const MAX_SESSIONS = 256;
+
+let loggedLintError = false;
 
 function runLint(payload) {
   return new Promise((resolve) => {
@@ -11,15 +14,32 @@ function runLint(payload) {
       LINT_BIN,
       ["--opencode"],
       { timeout: 5000, maxBuffer: 64 * 1024 },
-      (err, stdout) => {
-        if (err) return resolve("");
+      (err, stdout, stderr) => {
+        if (err) {
+          if (!loggedLintError) {
+            loggedLintError = true;
+            console.error("[luna.voice] lint failed:", err.message, String(stderr || "").trim());
+          }
+          return resolve("");
+        }
+        loggedLintError = false;
         resolve(String(stdout || "").trim());
       },
     );
-    child.on("error", () => resolve(""));
+    child.on("error", (err) => {
+      if (!loggedLintError) {
+        loggedLintError = true;
+        console.error("[luna.voice] spawn failed:", err.message);
+      }
+      resolve("");
+    });
     try {
       child.stdin.end(JSON.stringify(payload));
-    } catch {
+    } catch (err) {
+      if (!loggedLintError) {
+        loggedLintError = true;
+        console.error("[luna.voice] stdin write failed:", err?.message || err);
+      }
       resolve("");
     }
   });
@@ -36,15 +56,26 @@ function extractText(content) {
 }
 
 function alreadyInjected(msg) {
-  if (!msg || !Array.isArray(msg.content)) return false;
+  if (!msg || msg.role !== "system" || !Array.isArray(msg.content)) return false;
   return msg.content.some(
-    (part) =>
-      part &&
-      part.type === "text" &&
-      typeof part.text === "string" &&
-      part.text.includes("<system-reminder>") &&
-      part.text.includes(MARKER),
+    (part) => part && part.type === "text" && typeof part.text === "string" && part.text.includes(MARKER),
   );
+}
+
+function touchSession(sessions, sid) {
+  let state = sessions.get(sid);
+  if (state) {
+    // refresh recency for LRU eviction
+    sessions.delete(sid);
+  } else {
+    state = { round: 0, lastLintedKey: "" };
+    if (sessions.size >= MAX_SESSIONS) {
+      const oldest = sessions.keys().next().value;
+      if (oldest !== undefined) sessions.delete(oldest);
+    }
+  }
+  sessions.set(sid, state);
+  return state;
 }
 
 export default {
@@ -60,11 +91,7 @@ export default {
       if (!lastMsg || alreadyInjected(lastMsg)) return;
 
       const sid = String(event.sessionID || "default");
-      let state = sessions.get(sid);
-      if (!state) {
-        state = { round: 0, lastLintedKey: "" };
-        sessions.set(sid, state);
-      }
+      const state = touchSession(sessions, sid);
 
       let assistantCount = 0;
       let lastAssistantText = "";
@@ -80,36 +107,22 @@ export default {
       const textToLint = key !== state.lastLintedKey ? lastAssistantText : "";
       state.lastLintedKey = key;
 
+      let note = "";
       if (lastMsg.role === "user") {
         state.round = 0;
-        const note = await runLint({ mode: "turn", round: 0, text: textToLint });
-        if (!note) return;
-        const reminderPart = {
-          type: "text",
-          text: `<system-reminder>\n${note}\n</system-reminder>`,
-        };
-        if (Array.isArray(lastMsg.content)) {
-          lastMsg.content = [...lastMsg.content, reminderPart];
-        } else if (typeof lastMsg.content === "string") {
-          lastMsg.content = [
-            { type: "text", text: lastMsg.content },
-            reminderPart,
-          ];
-        }
+        note = await runLint({ mode: "turn", round: 0, text: textToLint });
       } else {
         state.round += 1;
-        const note = await runLint({ mode: "mid", round: state.round, text: textToLint });
-        if (!note) return;
-        messages.push({
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text: `<system-reminder>\n${note}\n</system-reminder>`,
-            },
-          ],
-        });
+        note = await runLint({ mode: "mid", round: state.round, text: textToLint });
       }
+      if (!note) return;
+
+      // OpenCode v2 lowers trailing role:"system" messages cleanly across every provider
+      // (Anthropic merges into user/tool turn, Gemini separates from functionResponse, OpenAI/DeepSeek native).
+      messages.push({
+        role: "system",
+        content: [{ type: "text", text: note }],
+      });
     });
   },
 };
