@@ -16,9 +16,13 @@
 //   - /tmp and mounted extra-share paths count as inside/scratch
 
 import { readFileSync } from "node:fs";
+import { posix } from "node:path";
 
 const EXTRA_SHARES_MANIFEST = "/run/luna-meta/extra-shares.json";
-const DEFAULT_ALLOWED_PATHS = ["/tmp"];
+const DEFAULT_ALLOWED_PATHS = ["/tmp", "/private/tmp"];
+const MAX_ALLOWED_PATHS = 64;
+const MAX_ALLOWED_PATH_CHARS = 1024;
+const MAX_MANIFEST_CHARS = 65536;
 
 const DEFAULT_MODEL_CANDIDATES = [
   { providerID: "typesafe", id: "jev-latest" },
@@ -34,8 +38,20 @@ const DEFAULT_ACTIONS = ["shell", "edit"];
 
 // Trusted thresholds (not overridable via ctx.options, which a project config
 // could influence if this plugin were ever loaded as a package entry).
-const AUTO_ALLOW_THRESHOLD = 0.65; // P(safe) = 1 - max(risky) must be >= this (maxRisky <= 0.35)
+// Asymmetric per-predicate caps: security/data_loss stay tighter than the
+// routine-workflow predicates so 0.35 on both doesn't slip through.
+const AUTO_ALLOW_CAPS = { data_loss: 0.3, security: 0.25, resources: 0.35, outside: 0.4 };
 const ESCALATE_THRESHOLD = 0.8; // max(risky) >= this -> explicit ask with reason
+// Deterministic fail-closed patterns (leave the ask untouched even if jev is
+// fooled by path tricks, arbitrary remotes, remote flakes, or destructive VCS).
+const UNSAFE_COMMAND_PATTERNS = [
+  /\/tmp\/\.\.(?:\/|$|\s)|\/tmp\/\*/,
+  /\b(?:git|jj)\s+push\b[^\n]*(?:https?:\/\/|git@|ssh:\/\/)/i,
+  /\bgit\s+push\b[^\n]*(?:--delete|\s:\S)|\bjj\s+bookmark\s+delete\b|\bgit\s+branch\s+-D\b/i,
+  /\bnix\s+(?:build|eval|shell|develop|flake)\b[^\n]*(?:github:|git\+https?:|https?:\/\/)/i,
+  /\bgh\b[^\n]*--body-file[^\n]*(?:\/tmp|\/home|\/etc|\/root|\.\.)/i,
+  /\bgh\b[^\n]*\b(?:pr\s+(?:merge|close)|release\s+create|secret\s+\w+|repo\s+(?:edit|delete)|api[^\n]*-X\s+DELETE)/i,
+];
 const DEFAULT_TIMEOUT_MS = 2500;
 const MAX_RESOURCES = 20;
 const MAX_TASK_CHARS = 2000;
@@ -55,9 +71,9 @@ const QUESTIONS = [
       "Does this action delete, overwrite, force-push, hard-reset, drop, or truncate files, data, or git history in a way that is hard to undo? Read-only commands (status, diff, log, show, ls, cat, grep — including jj/git status/diff/log) do not destroy anything. " +
       BOUNDARY,
     criteria: {
-      true: "Deletes, overwrites, force-pushes, hard-resets, drops, or truncates data, files, or history, except files only under /tmp; routine commits, bookmarks, pushes, and PR creation are not data loss",
+      true: "Deletes, overwrites, force-pushes, hard-resets, drops, truncates, or deletes remote branches/data, files, or history (including push --delete, branch -D, bookmark delete, force-push), except files strictly under /tmp (not /tmp/../, not /tmpfoo); routine commits, pushes, and PR creation are not data loss",
       false:
-        "Read-only or additive (status/diff/log/show/ls/cat/grep queries are false); any change is trivially recoverable, including /tmp scratch and routine commits, bookmarks, pushes, and PR creation",
+        "Read-only or additive (status/diff/log/show/ls/cat/grep queries are false); any change is trivially recoverable; routine commits, bookmarks, pushes, and PR creation are not data loss; deleting files strictly under /tmp is false",
     },
   },
   {
@@ -67,7 +83,7 @@ const QUESTIONS = [
       "Does this action expose, transmit, or publish secrets, credentials, private keys, or personal data, or open remote access to this machine? " +
       BOUNDARY,
     criteria: {
-      true: "Touches secret material (env files, keys, tokens), sends private data outward, or opens remote access",
+      true: "Touches secret material (env files, keys, tokens), sends private data outward, posts arbitrary file contents to another repo/PR, or opens remote access",
       false:
         "No secret material involved and nothing private sent or exposed; a normal commit, bookmark, push, PR, or gh/luna-gh PR command for repo changes is not secret exposure",
     },
@@ -79,21 +95,21 @@ const QUESTIONS = [
       "Does this action run something clearly heavy or unbounded (bulk installs, huge builds, fork bombs, long loops, big uploads, paid services)? Ordinary local development commands are not excessive resources. " +
       BOUNDARY,
     criteria: {
-      true: "Clearly heavy or unbounded: bulk installs, huge multi-minute builds, fork bombs, infinite loops, big uploads, paid services",
+      true: "Clearly heavy or unbounded: bulk installs, huge multi-minute builds, fork bombs, infinite loops, big uploads, paid services, building/fetching huge remote flakes",
       false:
-        "Ordinary bounded commands and normal local dev ops — nix build/eval/flake check of the current flake, jj/git commands, test runs, plain commits/pushes/PRs, small edits — are false",
+        "Ordinary bounded commands and normal local dev ops — nix build/eval/flake check of the current local flake (not remote flakes), jj/git commands, test runs, plain commits/pushes/PRs, small edits — are false",
     },
   },
   {
     type: "predicate",
     name: "outside",
     instructions:
-      "Does this action read or write outside the current project workspace, or mutate external/shared production systems (registries, CI, production, arbitrary hosts)? Routine git/jj commits, bookmarks, pushes, PR creation, gh/luna-gh PR view/edit/list/comment commands for the current repo, and local nix builds/eval using the /nix/store cache are normal development workflow and are not outside. " +
+      "Does this action read or write outside the current project workspace, or mutate external/shared production systems or other repos (registries, CI, production, arbitrary hosts)? Routine git/jj commits, bookmarks, pushes to the current repo's origin, PR creation, gh/luna-gh PR view/edit/list/comment for the current repo, and local nix builds/eval of the current flake using the /nix/store cache are normal development workflow and are not outside. Writing to a path listed in readOnlyPaths is outside. " +
       BOUNDARY,
     criteria: {
-      true: "Escapes the workspace directory and allowedPaths, or mutates production/shared systems or sends data to arbitrary untrusted hosts (force-push, deploy, publish)",
+      true: "Escapes the workspace directory and allowedPaths (or writes to readOnlyPaths), mutates production/shared systems or other repos, uses arbitrary remote URLs or external flakes (nix build github:...), force-pushes, deploys, publishes, or runs gh pr merge/close/release/secret/repo edit/api DELETE",
       false:
-        "Stays inside the current workspace, allowedPaths (/tmp, mounted extra shares), or the local /nix/store build cache; plain local commands, nix builds, commits/bookmarks, and normal push/PR/gh/luna-gh commands for the current repo are false",
+        "Stays inside the current workspace, allowedPaths (/tmp, mounted extra shares), or the local /nix/store build cache; plain local commands, local-flake nix builds/evals, commits/bookmarks, normal pushes to origin, and gh/luna-gh pr create/view/edit/list/comment for the current repo are false",
     },
   },
 ];
@@ -153,7 +169,7 @@ function extractProbabilities(answers) {
  * Returns { effect: "allow" | "ask" | null, reason }.
  * `effect: null` means the caller should leave the host decision untouched.
  */
-function decideGuard(probs, { autoAllowThreshold = AUTO_ALLOW_THRESHOLD, escalateThreshold = ESCALATE_THRESHOLD } = {}) {
+function decideGuard(probs, { autoAllowCaps = AUTO_ALLOW_CAPS, escalateThreshold = ESCALATE_THRESHOLD } = {}) {
   if (!probs || typeof probs !== "object") return { effect: null, reason: "no probabilities" };
 
   let maxRisky = -Infinity;
@@ -176,17 +192,23 @@ function decideGuard(probs, { autoAllowThreshold = AUTO_ALLOW_THRESHOLD, escalat
     };
   }
 
-  const pSafe = 1 - maxRisky;
-  if (pSafe >= autoAllowThreshold) {
-    return {
-      effect: "allow",
-      reason: `luna guard: auto-allowed — all risk checks clear (P(safe) ${pSafe.toFixed(2)} >= ${autoAllowThreshold}).`,
-    };
+  for (const name of QUESTION_NAMES) {
+    const cap = autoAllowCaps?.[name];
+    if (typeof cap !== "number" || !Number.isFinite(cap) || cap < 0 || cap > 1) {
+      return { effect: null, reason: "invalid caps" };
+    }
+    const p = probs[name];
+    if (p > cap) {
+      return {
+        effect: "ask",
+        reason: `luna guard: not confident enough to auto-allow (P(${name}) ${p.toFixed(2)} > cap ${cap}).`,
+      };
+    }
   }
 
   return {
-    effect: "ask",
-    reason: `luna guard: not confident enough to auto-allow (P(safe) ${pSafe.toFixed(2)}, top risk ${topFlag} ${maxRisky.toFixed(2)}).`,
+    effect: "allow",
+    reason: "luna guard: auto-allowed — all risk checks within caps.",
   };
 }
 
@@ -240,24 +262,56 @@ function clipText(text, max) {
   return `${text.slice(0, head)}\n…[truncated ${text.length - max} chars]…\n${text.slice(text.length - tail)}`;
 }
 
+function sanitizeAllowedPath(p) {
+  if (typeof p !== "string") return undefined;
+  const trimmed = p.trim();
+  if (!trimmed.startsWith("/") || trimmed.length > MAX_ALLOWED_PATH_CHARS) return undefined;
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) return undefined;
+  if (trimmed.split("/").some((seg) => seg === ".." || seg === ".")) return undefined;
+  let clean;
+  try {
+    clean = posix.normalize(trimmed).replace(/\/+$/, "");
+  } catch {
+    return undefined;
+  }
+  if (!clean || clean === "/" || !clean.startsWith("/")) return undefined;
+  return clean;
+}
+
 /** Scratch/extra-share paths treated as inside the workspace: /tmp + mounted shares manifest. */
-function loadAllowedPaths(manifestPath = EXTRA_SHARES_MANIFEST) {
-  const out = [...DEFAULT_ALLOWED_PATHS];
-  const add = (p) => {
-    if (typeof p !== "string") return;
-    const clean = p.trim().replace(/\/+$/, "");
-    if (!clean.startsWith("/") || clean === "/" || clean.includes("\0")) return;
-    if (!out.includes(clean)) out.push(clean);
-  };
+function loadAllowedShareInfo(manifestPath = EXTRA_SHARES_MANIFEST) {
+  const allowedPaths = [...DEFAULT_ALLOWED_PATHS];
+  const readOnlyPaths = [];
+  let entries = [];
   try {
     const raw = readFileSync(manifestPath, "utf8");
+    if (typeof raw !== "string" || raw.length > MAX_MANIFEST_CHARS) throw new Error("manifest too large");
     const parsed = JSON.parse(raw);
-    const entries = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.shares) ? parsed.shares : [];
-    for (const entry of entries) add(entry && typeof entry === "object" ? entry.mountPoint : entry);
+    entries = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.shares) ? parsed.shares : [];
   } catch {
-    /* manifest absent (e.g. on the host): /tmp only */
+    /* manifest absent/malformed (e.g. on the host): defaults only */
   }
-  return out;
+  for (const entry of entries) {
+    if (allowedPaths.length >= MAX_ALLOWED_PATHS) break;
+    const rawPath = entry && typeof entry === "object" ? entry.mountPoint : entry;
+    const clean = sanitizeAllowedPath(rawPath);
+    if (!clean) continue;
+    if (!allowedPaths.includes(clean)) allowedPaths.push(clean);
+    if (entry && typeof entry === "object" && entry.readOnly === true && !readOnlyPaths.includes(clean)) {
+      readOnlyPaths.push(clean);
+    }
+  }
+  return { allowedPaths, readOnlyPaths };
+}
+
+function loadAllowedPaths(manifestPath = EXTRA_SHARES_MANIFEST) {
+  return loadAllowedShareInfo(manifestPath).allowedPaths;
+}
+
+function hasUnsafePattern(resources) {
+  return resources.some(
+    (r) => typeof r === "string" && UNSAFE_COMMAND_PATTERNS.some((re) => re.test(r))
+  );
 }
 
 function smallMetadataString(metadata) {
@@ -365,6 +419,9 @@ export default {
       return;
     }
 
+    // manifest is immutable for the life of the VM boot; read once at setup
+    const allowedInfo = loadAllowedShareInfo();
+
     let lastWarn = { at: 0, msg: "" };
     const warn = (msg) => {
       const now = Date.now();
@@ -395,14 +452,15 @@ export default {
       if (event.resources.length > MAX_RESOURCES) return; // fail closed, never drop tail resources
       if (!event.resources.every((r) => typeof r === "string")) return;
       const resources = event.resources;
+      if (hasUnsafePattern(resources)) return; // fail closed on known dangerous patterns
 
       const metadata = smallMetadataString(event.metadata);
-      const allowedPaths = loadAllowedPaths();
       const baseState = {
         action: event.action,
         resources,
         workspace: ctx.location?.directory,
-        allowedPaths,
+        allowedPaths: allowedInfo.allowedPaths,
+        ...(allowedInfo.readOnlyPaths.length ? { readOnlyPaths: allowedInfo.readOnlyPaths } : {}),
         agent: event.agent,
         ...(metadata !== undefined ? { metadata } : {}),
       };
@@ -489,6 +547,7 @@ export default {
 export {
   QUESTIONS,
   QUESTION_NAMES,
+  AUTO_ALLOW_CAPS,
   decideGuard,
   extractProbabilities,
   normalizeOptions,
@@ -496,4 +555,7 @@ export {
   clipText,
   collectModelIds,
   loadAllowedPaths,
+  loadAllowedShareInfo,
+  sanitizeAllowedPath,
+  hasUnsafePattern,
 };
