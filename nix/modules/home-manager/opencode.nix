@@ -52,8 +52,8 @@ in
     pkgs.rv32ima.opencode
   ]
   ++ lib.optionals lunaVmEnabled [
-    # in here th vm is th execution boundary, so auto-approve permissions inside luna-sandbox
-    (pkgs.writeShellScriptBin "opencode-vm" ''exec ${lunaVm}/bin/luna-vm --opencode --auto "$@"'')
+    # no --auto: jev guardrails auto-allow confident-safe asks, risky/uncertain ones still reach ellie
+    (pkgs.writeShellScriptBin "opencode-vm" ''exec ${lunaVm}/bin/luna-vm --opencode "$@"'')
   ];
 
   home.file = {
