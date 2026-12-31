@@ -87,8 +87,16 @@ export default {
       const messages = event?.messages;
       if (!Array.isArray(messages) || messages.length === 0) return;
 
-      const lastMsg = messages[messages.length - 1];
-      if (!lastMsg || alreadyInjected(lastMsg)) return;
+      // Scan backwards past any trailing role:"system" updates (from OpenCode or other plugins)
+      // so we both catch retries even if another plugin appended after us and still see the real
+      // preceding turn role (user vs tool/assistant).
+      let idx = messages.length - 1;
+      while (idx >= 0 && messages[idx]?.role === "system") {
+        if (alreadyInjected(messages[idx])) return;
+        idx -= 1;
+      }
+      if (idx < 0) return;
+      const lastNonSystem = messages[idx];
 
       const sid = String(event.sessionID || "default");
       const state = touchSession(sessions, sid);
@@ -108,7 +116,7 @@ export default {
       state.lastLintedKey = key;
 
       let note = "";
-      if (lastMsg.role === "user") {
+      if (lastNonSystem.role === "user") {
         state.round = 0;
         note = await runLint({ mode: "turn", round: 0, text: textToLint });
       } else {
