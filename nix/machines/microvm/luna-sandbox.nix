@@ -253,6 +253,52 @@
       '';
     };
 
+    # remote profile boot tweaks (luna-vm stages /run/luna-meta/remote-mode before boot).
+    # detaches th dummy virtiofs workspace/memory shares, bind-mounts th remote-local
+    # workspace from persist, strips general sudo from luna (keeps exact poweroff), nd
+    # writes th nix-daemon proxy drop-in since remote has no NIC nd nix-daemon doesnt
+    # inherit luna's shell env.
+    systemd.services.luna-sandbox-remote-boot = {
+      description = "Apply luna-sandbox remote profile boot tweaks";
+      wantedBy = [ "multi-user.target" ];
+      before = [
+        "sshd.service"
+        "nix-daemon.service"
+      ];
+      after = [ "local-fs.target" ];
+      unitConfig = {
+        RequiresMountsFor = [
+          "/run/luna-meta"
+          "/persist"
+        ];
+        ConditionPathExists = "/run/luna-meta/remote-mode";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        set -eu
+        ${pkgs.util-linux}/bin/umount /workspace || true
+        ${pkgs.coreutils}/bin/mkdir -p /persist/workspace
+        ${pkgs.coreutils}/bin/chown luna:users /persist/workspace
+        ${pkgs.util-linux}/bin/mount --bind /persist/workspace /workspace
+        ${pkgs.util-linux}/bin/umount /run/luna-memory || true
+        ${pkgs.gnused}/bin/sed -i 's/^\(wheel:[^:]*:[^:]*:\).*/\1/' /etc/group
+        cat > /etc/sudoers <<'EOF'
+        luna ALL=(root) NOPASSWD: /run/current-system/sw/bin/poweroff ""
+        EOF
+        ${pkgs.coreutils}/bin/chmod 440 /etc/sudoers
+        ${pkgs.coreutils}/bin/mkdir -p /run/systemd/system/nix-daemon.service.d
+        cat > /run/systemd/system/nix-daemon.service.d/10-remote-proxy.conf <<'EOF'
+        [Service]
+        Environment="HTTP_PROXY=http://127.0.0.1:18080" "http_proxy=http://127.0.0.1:18080" "HTTPS_PROXY=http://127.0.0.1:18080" "https_proxy=http://127.0.0.1:18080" "NO_PROXY=127.0.0.1,localhost,::1" "no_proxy=127.0.0.1,localhost,::1"
+        EOF
+        ${pkgs.systemd}/bin/systemctl daemon-reload
+        ${pkgs.systemd}/bin/systemctl try-restart nix-daemon.service || true
+      '';
+    };
+
     systemd.services.vsock-ssh-proxy = {
       description = "Bridge virtio-vsock:2222 to local sshd";
       after = [ "sshd.service" ];
@@ -269,7 +315,7 @@
 
     networking.useNetworkd = true;
     systemd.network.enable = true;
-    systemd.network.wait-online.enable = true;
+    systemd.network.wait-online.enable = false;
     systemd.network.networks."10-usernet" = {
       matchConfig.Type = "ether";
       networkConfig = {
@@ -324,6 +370,7 @@
       # used by guest services nd scripts (tomlkit 4 updating ~/.codex/config.toml cleanly)
       (python3.withPackages (ps: [ ps.tomlkit ]))
       ripgrep
+      rv32ima.icm
       rv32ima.herdr
       rv32ima.luna-gh
       rv32ima.luna-voice-hooks

@@ -16,13 +16,19 @@ writers.writePython3Bin "luna-vm"
     doCheck = false;
   }
   ''
+    import asyncio
     import fcntl
+    import http.client
+    import ipaddress
     import json
     import os
     import re
+    import secrets
     import shlex
     import shutil
     import signal
+    import socket
+    import sqlite3
     import subprocess
     import sys
     import tempfile
@@ -37,6 +43,21 @@ writers.writePython3Bin "luna-vm"
     DEFAULT_OP_REF = "${defaultOpRef}"
     DEFAULT_METRICS_HOST = "vm.tail09d5b.ts.net"
     MICROVM_RUN = "${runner}/bin/microvm-run"
+    PROXY_GUEST_PORT = 18080
+    REMOTE_OPENCODE_PORT = 4096
+    REMOTE_PROXY_DEFAULT_ALLOW = {
+        "api.anthropic.com": False,
+        "llm.tail09d5b.ts.net": True,
+        "cache.nixos.org": False,
+        "cache.t4t.net": True,
+        "models.dev": False,
+        "opencode.ai": False,
+        "api.opencode.ai": False,
+        "huggingface.co": False,
+        "cas-bridge.xethub.hf.co": False,
+        "cdn-lfs.hf.co": False,
+        "cdn-lfs-us-1.hf.co": False,
+    }
 
     # guest ends of th forwarded icm nd metrics sockets (dirs made 0700 luna by tmpfiles in luna-sandbox.nix)
     ICM_GUEST_SOCK = "/run/luna-icm/server.sock"
@@ -71,6 +92,10 @@ writers.writePython3Bin "luna-vm"
       --share <dir>[:dest][:ro]  Share an extra folder at /workspaces/<name> or <dest>
                                  (repeatable; alias: --add-dir)
       --size <size>              Initial size for persist.img if creating it (default: 20G)
+      --remote                   Stripped remote profile: no host shares/bridges, VM-local workspace copy,
+                                 one-way memory snapshot, no NIC, egress only via host HTTPS proxy,
+                                 runs opencode serve on loopback (use with --opencode or `up`)
+      --fresh                    With --remote: replace existing remote workspace copy
       -h, --help                 Show this help"""
 
     RESERVED_MOUNT_EXACT = {
@@ -114,6 +139,8 @@ writers.writePython3Bin "luna-vm"
         persist_size = "20G"
         extra_args = []
         supervise_spec = ""
+        remote = False
+        fresh = False
         i = 0
 
         if argv and argv[0] in ("up", "down", "status"):
@@ -176,6 +203,12 @@ writers.writePython3Bin "luna-vm"
             elif arg.startswith("--size="):
                 persist_size = arg.split("=", 1)[1]
                 i += 1
+            elif arg == "--remote":
+                remote = True
+                i += 1
+            elif arg == "--fresh":
+                fresh = True
+                i += 1
             elif arg in ("-h", "--help"):
                 print(USAGE)
                 sys.exit(0)
@@ -185,7 +218,7 @@ writers.writePython3Bin "luna-vm"
             else:
                 extra_args.append(arg)
                 i += 1
-        return mode, workdir, share_specs, persist_size, extra_args, supervise_spec
+        return mode, workdir, share_specs, persist_size, extra_args, supervise_spec, remote, fresh
 
 
     def parse_size(spec):
@@ -325,13 +358,16 @@ writers.writePython3Bin "luna-vm"
         return None, None
 
 
-    def stage_vcs_config(meta_dir, workdir, extra_shares):
+    def stage_vcs_config(meta_dir, workdir, extra_shares, neutral=False):
         home = os.path.expanduser("~")
-        primary_name, primary_email = detect_vcs_identity(workdir)
-        if not (primary_name and primary_email):
-            primary_name, primary_email = detect_vcs_identity(home)
-        if not (primary_name and primary_email):
+        if neutral:
             primary_name, primary_email = "luna", "362112044+luna-t4t[bot]@users.noreply.github.com"
+        else:
+            primary_name, primary_email = detect_vcs_identity(workdir)
+            if not (primary_name and primary_email):
+                primary_name, primary_email = detect_vcs_identity(home)
+            if not (primary_name and primary_email):
+                primary_name, primary_email = "luna", "362112044+luna-t4t[bot]@users.noreply.github.com"
 
         with open(os.path.join(meta_dir, "gitconfig"), "w", encoding="utf-8") as f:
             f.write("[user]\n")
@@ -416,6 +452,328 @@ writers.writePython3Bin "luna-vm"
                 f.write("\n".join(lines))
 
         stage_vcs_config(meta_dir, workdir, extra_shares)
+
+
+    def remote_proxy_allowlist():
+        allow = dict(REMOTE_PROXY_DEFAULT_ALLOW)
+        extra = os.environ.get("LUNA_VM_REMOTE_ALLOW", "")
+        for host in extra.split(","):
+            host = host.strip().lower().rstrip(".")
+            if host:
+                allow[host] = allow.get(host, False)
+        return allow
+
+
+    def find_free_port():
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+
+    def is_blocked_proxy_ip(ip, allow_private):
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+            return True
+        if allow_private:
+            return False
+        return not ip.is_global
+
+
+    def proxy_log(log_path, line):
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {line}\n")
+        except OSError:
+            pass
+
+
+    async def handle_proxy_client(reader, writer, allow, log_path):
+        async def send_error(code, text):
+            try:
+                writer.write(f"HTTP/1.1 {code} {text}\r\nConnection: close\r\n\r\n".encode())
+                await writer.drain()
+            except Exception:
+                pass
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+        try:
+            header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+        except Exception:
+            await send_error(400, "Bad Request")
+            return
+        try:
+            first = header.decode("latin-1").split("\r\n", 1)[0]
+            method, target, _version = first.split(" ", 2)
+        except Exception:
+            await send_error(400, "Bad Request")
+            return
+        if method != "CONNECT":
+            proxy_log(log_path, f"DENY method={method} target={target!r}")
+            await send_error(405, "Method Not Allowed")
+            return
+        host = ""
+        port_s = ""
+        if target.startswith("["):
+            host, sep, rest = target[1:].partition("]")
+            if rest.startswith(":"):
+                port_s = rest[1:]
+        else:
+            host, sep, port_s = target.rpartition(":")
+        try:
+            port = int(port_s)
+        except ValueError:
+            port = 0
+        host = host.lower().rstrip(".")
+        if not sep or not host or port != 443:
+            proxy_log(log_path, f"DENY target={target!r}")
+            await send_error(403, "Forbidden")
+            return
+        try:
+            ipaddress.ip_address(host)
+            is_ip_literal = True
+        except ValueError:
+            is_ip_literal = False
+        if is_ip_literal or host not in allow:
+            proxy_log(log_path, f"DENY host={host} port={port}")
+            await send_error(403, "Forbidden")
+            return
+        allow_private = bool(allow.get(host))
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except Exception as exc:
+            proxy_log(log_path, f"DENY host={host} resolve-failed {exc}")
+            await send_error(502, "Bad Gateway")
+            return
+        candidates = []
+        for _family, _socktype, _proto, _canon, sockaddr in infos:
+            try:
+                ip = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
+            except ValueError:
+                continue
+            if is_blocked_proxy_ip(ip, allow_private):
+                proxy_log(log_path, f"DENY host={host} blocked-ip={ip}")
+                await send_error(403, "Forbidden")
+                return
+            candidates.append(sockaddr)
+        if not candidates:
+            proxy_log(log_path, f"DENY host={host} no-addrs")
+            await send_error(502, "Bad Gateway")
+            return
+        target_reader = None
+        target_writer = None
+        for sockaddr in candidates:
+            try:
+                target_reader, target_writer = await asyncio.wait_for(
+                    asyncio.open_connection(sockaddr[0], port), timeout=10
+                )
+                break
+            except Exception:
+                continue
+        if target_writer is None:
+            proxy_log(log_path, f"DENY host={host} connect-failed")
+            await send_error(502, "Bad Gateway")
+            return
+        try:
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+        except Exception:
+            target_writer.close()
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return
+        proxy_log(log_path, f"ALLOW host={host} port={port}")
+
+        async def pipe(src, dst):
+            try:
+                while True:
+                    data = await src.read(65536)
+                    if not data:
+                        break
+                    dst.write(data)
+                    await dst.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    if dst.can_write_eof():
+                        dst.write_eof()
+                except Exception:
+                    pass
+
+        try:
+            await asyncio.gather(pipe(reader, target_writer), pipe(target_reader, writer))
+        finally:
+            for w in (target_writer, writer):
+                try:
+                    w.close()
+                    await w.wait_closed()
+                except Exception:
+                    pass
+
+
+    def run_proxy(port, allow_file, log_path):
+        with open(allow_file, "r", encoding="utf-8") as f:
+            allow = json.load(f)
+
+        async def main_loop():
+            async def handle(r, w):
+                await handle_proxy_client(r, w, allow, log_path)
+
+            server = await asyncio.start_server(handle, "127.0.0.1", port, limit=65536)
+            async with server:
+                await server.serve_forever()
+
+        try:
+            asyncio.run(main_loop())
+        except KeyboardInterrupt:
+            pass
+
+
+    def get_remote_opencode_password(state_dir):
+        os.makedirs(state_dir, exist_ok=True)
+        pw_file = os.path.join(state_dir, "remote-opencode-password")
+        pw = os.environ.get("LUNA_VM_OPENCODE_PASSWORD", "").strip()
+        if not pw:
+            if os.path.isfile(pw_file):
+                try:
+                    with open(pw_file, "r", encoding="utf-8") as f:
+                        pw = f.read().strip()
+                except OSError:
+                    pw = ""
+            if not pw:
+                pw = secrets.token_urlsafe(32)
+        with open(pw_file, "w", encoding="utf-8") as f:
+            f.write(pw + "\n")
+        os.chmod(pw_file, 0o600)
+        return pw, pw_file
+
+
+    def stage_remote_meta(meta_dir, workdir, password):
+        home = os.path.expanduser("~")
+        os.makedirs(meta_dir, exist_ok=True)
+        open(os.path.join(meta_dir, "remote-mode"), "w", encoding="utf-8").close()
+
+        claude_md = os.path.join(home, ".claude", "CLAUDE.md")
+        if os.path.isfile(claude_md):
+            os.makedirs(os.path.join(meta_dir, "claude"), exist_ok=True)
+            shutil.copyfile(claude_md, os.path.join(meta_dir, "claude", "CLAUDE.md"))
+
+        proxy_url = f"http://127.0.0.1:{PROXY_GUEST_PORT}"
+        env_lines = [
+            f"export HTTP_PROXY={proxy_url}",
+            f"export http_proxy={proxy_url}",
+            f"export HTTPS_PROXY={proxy_url}",
+            f"export https_proxy={proxy_url}",
+            "export NO_PROXY=127.0.0.1,localhost,::1",
+            "export no_proxy=127.0.0.1,localhost,::1",
+            "export OPENCODE_DISABLE_AUTOUPDATE=1",
+            "export GIT_TERMINAL_PROMPT=0",
+        ]
+        for var in (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        ):
+            val = os.environ.get(var, "")
+            if val:
+                env_lines.append(f"export {var}={shlex.quote(val)}")
+        env_path = os.path.join(meta_dir, "env")
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(env_lines) + "\n")
+        os.chmod(env_path, 0o600)
+
+        serve_env_path = os.path.join(meta_dir, "opencode-serve.env")
+        with open(serve_env_path, "w", encoding="utf-8") as f:
+            f.write(f"export OPENCODE_PASSWORD={shlex.quote(password)}\n")
+            f.write(f"export OPENCODE_SERVER_PASSWORD={shlex.quote(password)}\n")
+        os.chmod(serve_env_path, 0o600)
+
+        with open(os.path.join(meta_dir, "remote-context.md"), "w", encoding="utf-8") as f:
+            f.write(
+                "\n# luna-sandbox remote profile note\n\n"
+                "you're in stripped `--remote` mode inside th terrarium.\n\n"
+                f"- `/workspace` is a VM-local copy of a snapshot of ellie's `{workdir}`; edits here do NOT land on her mac nd don't auto-export back.\n"
+                "- there is no host virtiofs share of th real workspace, no `/run/luna-memory` mount, no host icm socket/bridge, no metrics bridge, no rex/rex-inbox, nd no NIC.\n"
+                "- icm nd project memories r one-way snapshots from th host at boot. recall works, writes stay local nd r never merged back.\n"
+                "- outbound network only goes through th host filtering HTTPS proxy (loopback tunnel). arbitrary internet/tailnet/LAN hosts won't work, nd denied hosts r logged host-side.\n"
+                "- opencode runs as a password-protected loopback server; normal guardrails/asks apply, no --auto.\n"
+                "- luna has no general sudo in remote mode (only exact poweroff).\n"
+            )
+
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+        halogen_key = os.path.join(xdg_cfg, "halogen", "api-key")
+        if os.path.isfile(halogen_key):
+            dst = os.path.join(meta_dir, "halogen-api-key")
+            shutil.copyfile(halogen_key, dst)
+            os.chmod(dst, 0o600)
+
+        xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+        host_auth = os.path.join(xdg_data, "opencode", "auth.json")
+        if not os.path.isfile(host_auth):
+            host_auth = os.path.join(home, "Library", "Application Support", "opencode", "auth.json")
+        if os.path.isfile(host_auth):
+            try:
+                with open(host_auth, "r", encoding="utf-8") as f:
+                    auth = json.load(f)
+                if isinstance(auth, dict):
+                    allowed = {
+                        k: v for k, v in auth.items() if k in ("anthropic", "opencode", "typesafe", "google")
+                    }
+                    if allowed:
+                        dst = os.path.join(meta_dir, "opencode-auth.json")
+                        with open(dst, "w", encoding="utf-8") as f:
+                            json.dump(allowed, f)
+                        os.chmod(dst, 0o600)
+            except (OSError, ValueError) as exc:
+                print(f"luna-vm: warning: could not read host opencode auth: {exc}", file=sys.stderr)
+
+        stage_vcs_config(meta_dir, workdir, [], neutral=True)
+
+        icm_src = os.environ.get("LUNA_VM_ICM_DB", "").strip()
+        if not icm_src:
+            for cand in (
+                os.path.join(home, "Library", "Application Support", "dev.icm.icm", "memories.db"),
+                os.path.join(home, ".local", "share", "icm", "memories.db"),
+            ):
+                if os.path.isfile(cand):
+                    icm_src = cand
+                    break
+        if icm_src and os.path.isfile(icm_src):
+            try:
+                icm_dir = os.path.join(meta_dir, "icm")
+                os.makedirs(icm_dir, exist_ok=True)
+                dst = os.path.join(icm_dir, "memories.db")
+                src_conn = sqlite3.connect(icm_src, timeout=10)
+                try:
+                    dst_conn = sqlite3.connect(dst)
+                    try:
+                        src_conn.backup(dst_conn)
+                    finally:
+                        dst_conn.close()
+                finally:
+                    src_conn.close()
+                os.chmod(dst, 0o600)
+            except sqlite3.Error as exc:
+                print(f"luna-vm: warning: icm snapshot failed ({icm_src}): {exc}", file=sys.stderr)
+        else:
+            print("luna-vm: warning: host icm db not found, starting without memory snapshot", file=sys.stderr)
+
+        project_slug = workdir.replace("/", "-")
+        mem_dir = os.path.join(home, ".claude", "projects", project_slug, "memory")
+        if os.path.isdir(mem_dir):
+            shutil.copytree(mem_dir, os.path.join(meta_dir, "memory-snapshot"), symlinks=False)
 
 
     SYNC_CMD = r"""
@@ -614,6 +972,83 @@ writers.writePython3Bin "luna-vm"
     """
 
 
+    SYNC_REMOTE_CMD = r"""
+      [ -r /run/luna-meta/env ] && . /run/luna-meta/env
+      export PATH="/run/current-system/sw/bin:$PATH:/usr/bin:/bin"
+      mkdir -p ~/.config/opencode/plugins ~/.local/share/opencode ~/.config/icm ~/.local/share/icm ~/.claude/projects/-workspace /workspace
+      if [ -f /run/luna-meta/claude/CLAUDE.md ]; then
+        cp -f /run/luna-meta/claude/CLAUDE.md ~/.claude/CLAUDE.md
+      else
+        : > ~/.claude/CLAUDE.md
+      fi
+      if [ -r /run/luna-meta/remote-context.md ]; then
+        printf "\n" >> ~/.claude/CLAUDE.md
+        cat /run/luna-meta/remote-context.md >> ~/.claude/CLAUDE.md
+      fi
+      cp -f ~/.claude/CLAUDE.md ~/.config/opencode/AGENTS.md
+      rm -rf ~/.claude/projects/-workspace/memory
+      mkdir -p ~/.claude/projects/-workspace
+      if [ -d /run/luna-meta/memory-snapshot ]; then
+        cp -a /run/luna-meta/memory-snapshot ~/.claude/projects/-workspace/memory
+      else
+        mkdir -p ~/.claude/projects/-workspace/memory
+      fi
+      rm -f ~/.local/share/icm/memories.db ~/.local/share/icm/memories.db-wal ~/.local/share/icm/memories.db-shm
+      if [ -r /run/luna-meta/icm/memories.db ]; then
+        install -Dm600 /run/luna-meta/icm/memories.db ~/.local/share/icm/memories.db
+      fi
+      printf '%s\n' '[embeddings]' 'enabled = true' "" '[extraction.summarizer]' 'provider = "auto"' > ~/.config/icm/config.toml
+      if [ -r /run/luna-meta/opencode-auth.json ]; then
+        install -Dm600 /run/luna-meta/opencode-auth.json ~/.local/share/opencode/auth.json
+      fi
+      if [ -r /run/luna-meta/halogen-api-key ]; then
+        install -Dm600 /run/luna-meta/halogen-api-key ~/.config/halogen/api-key
+      fi
+      oc_json="$HOME/.config/opencode/opencode.json"
+      existing=$(cat "$oc_json" 2>/dev/null || echo "{}")
+      [ -n "$existing" ] || existing="{}"
+      printf '%s\n' "$existing" | jq --arg icm /run/current-system/sw/bin/icm \
+        '.mcp = ((.mcp // {}) | .servers = ((.servers // {}) + { icm: { type: "local", protocol: "legacy", command: [$icm, "serve"] } }))' \
+        > "$oc_json.tmp" && mv -f "$oc_json.tmp" "$oc_json"
+      if [ -r /run/luna-meta/halogen-api-key ]; then
+        existing=$(cat "$oc_json" 2>/dev/null || echo "{}")
+        [ -n "$existing" ] || existing="{}"
+        printf '%s\n' "$existing" | jq '
+          .providers = ((.providers // {}) + {
+            halogen: {
+              name: "Halogen",
+              package: "@ai-sdk/openai-compatible",
+              settings: {
+                baseURL: "https://llm.tail09d5b.ts.net/v1",
+                apiKey: "{file:~/.config/halogen/api-key}"
+              },
+              models: {
+                "qwen3.8-flash-next": {
+                  name: "Qwen 3.8 Flash Next (Halogen)",
+                  limit: { context: 262144, output: 16384 },
+                  capabilities: {
+                    tools: true,
+                    input: ["text", "image"],
+                    output: ["text"],
+                    reasoning: { supported: true }
+                  }
+                }
+              }
+            }
+          })' > "$oc_json.tmp" && mv -f "$oc_json.tmp" "$oc_json"
+      fi
+      if [ -r /etc/luna-sandbox/opencode-voice-plugin.js ]; then
+        mkdir -p ~/.config/opencode/plugins
+        cp -f /etc/luna-sandbox/opencode-voice-plugin.js ~/.config/opencode/plugins/luna-voice.js
+      fi
+      if [ -r /etc/luna-sandbox/opencode-guardrails-plugin.js ]; then
+        mkdir -p ~/.config/opencode/plugins
+        cp -f /etc/luna-sandbox/opencode-guardrails-plugin.js ~/.config/opencode/plugins/luna-guardrails.js
+      fi
+      export PATH="$PATH:/usr/bin:/bin"
+    """
+
+
     def make_ssh_opts(ssh_sock, ssh_key):
         return [
             "-i", ssh_key,
@@ -674,7 +1109,7 @@ writers.writePython3Bin "luna-vm"
         tmpdir = tempfile.gettempdir()
         candidates = []
         for name in os.listdir(tmpdir):
-            if name.startswith("luna-vm."):
+            if name.startswith(("luna-vm.", "luna-vm-remote.")):
                 cand = os.path.join(tmpdir, name)
                 sock = os.path.join(cand, "ssh.sock")
                 key = os.path.join(cand, "id_ed25519")
@@ -686,8 +1121,9 @@ writers.writePython3Bin "luna-vm"
         return ""
 
 
-    def write_ssh_config(state_dir, ssh_sock, ssh_key):
-        cfg_path = os.path.join(state_dir, "ssh_config")
+    def write_ssh_config(state_dir, ssh_sock, ssh_key, profile="normal"):
+        cfg_name = "ssh_config-remote" if profile == "remote" else "ssh_config"
+        cfg_path = os.path.join(state_dir, cfg_name)
         content = (
             "# managed by luna-vm while luna-sandbox is running\n"
             "Host luna-sandbox\n"
@@ -757,10 +1193,16 @@ writers.writePython3Bin "luna-vm"
         return f"{prefix}cd {shlex.quote(guest_cwd)} && exec {target_bin} {remote_args}".rstrip()
 
 
-    def attach_vm(state_dir, extra_args):
-        runtime_dir = find_running_runtime_dir(state_dir)
-        if not runtime_dir:
+    def attach_vm(state_dir, extra_args, remote=False):
+        state = load_running_state(state_dir)
+        if not state:
             sys.exit("luna-vm: no running luna-vm found")
+        prof = state.get("profile", "normal")
+        if prof == "remote" and not remote:
+            sys.exit("luna-vm: running VM is remote profile; use luna-vm --remote --attach (host-only debugging)")
+        if prof != "remote" and remote:
+            sys.exit("luna-vm: no remote VM running")
+        runtime_dir = state["runtime_dir"]
         ssh_sock = os.path.join(runtime_dir, "ssh.sock")
         ssh_key = os.path.join(runtime_dir, "id_ed25519")
         ssh_opts = make_ssh_opts(ssh_sock, ssh_key)
@@ -844,11 +1286,22 @@ writers.writePython3Bin "luna-vm"
             proc.wait()
 
 
-    def run_vm_supervisor(state_dir, workdir, extra_shares, persist_size, daemon, on_ready=None, ready_file=""):
-        persist_img = os.path.join(state_dir, "persist.img")
-        lock_file = os.path.join(state_dir, "persist.lock")
+    def run_vm_supervisor(
+        state_dir,
+        workdir,
+        extra_shares,
+        persist_size,
+        daemon,
+        on_ready=None,
+        ready_file="",
+        profile="normal",
+        fresh=False,
+    ):
+        is_remote = profile == "remote"
+        persist_img = os.path.join(state_dir, "persist-remote.img" if is_remote else "persist.img")
+        lock_file = os.path.join(state_dir, "vm.lock")
         state_file = os.path.join(state_dir, "state.json")
-        ssh_cfg_file = os.path.join(state_dir, "ssh_config")
+        ssh_cfg_file = os.path.join(state_dir, "ssh_config-remote" if is_remote else "ssh_config")
         runtime_marker = os.path.join(state_dir, "runtime_dir")
         os.makedirs(state_dir, exist_ok=True)
 
@@ -939,109 +1392,166 @@ writers.writePython3Bin "luna-vm"
             shutil.copyfile(f"{ssh_key}.pub", os.path.join(meta_dir, "authorized_keys"))
             os.chmod(os.path.join(meta_dir, "authorized_keys"), 0o644)
 
-            # host-side icm stdio MCP bridge: each guest connection forks a real `icm serve` on th mac
-            icm_bin = resolve_icm_bin()
+            icm_bin = ""
             icm_forward = False
-            if icm_bin:
-                icm_log = open(os.path.join(runtime_dir, "icm-bridge.log"), "wb")
-                icm_proc = subprocess.Popen(
-                    [SOCAT, f"UNIX-LISTEN:{icm_host_sock},mode=0600,fork", f"EXEC:{icm_bin} serve"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=icm_log,
-                    stderr=subprocess.STDOUT,
-                )
-                icm_log.close()
-                for _ in range(40):
-                    if os.path.exists(icm_host_sock):
-                        icm_forward = True
-                        break
-                    if icm_proc.poll() is not None:
-                        break
-                    time.sleep(0.05)
-                if not icm_forward:
-                    print("luna-vm: warning: host icm socat bridge failed to start", file=sys.stderr)
-                    terminate_proc(icm_proc, timeout=2)
-                    icm_proc = None
-
-            # host-side socat TLS bridge 2 tailnet vmauth (read-only enforced server-side by vmauth)
-            metrics_host, metrics_port = resolve_metrics_target()
             metrics_forward = False
-            if metrics_host:
-                metrics_log = open(os.path.join(runtime_dir, "metrics-bridge.log"), "wb")
-                metrics_proc = subprocess.Popen(
-                    [
-                        SOCAT,
-                        f"UNIX-LISTEN:{metrics_host_sock},mode=0600,fork",
-                        f"OPENSSL:{metrics_host}:{metrics_port},cafile={CA_BUNDLE},snihost={metrics_host}",
-                    ],
+            proxy_log_path = os.path.join(runtime_dir, "egress-proxy.log")
+            bridge_forward_opts = []
+            if not is_remote:
+                # host-side icm stdio MCP bridge: each guest connection forks a real `icm serve` on th mac
+                icm_bin = resolve_icm_bin()
+                if icm_bin:
+                    icm_log = open(os.path.join(runtime_dir, "icm-bridge.log"), "wb")
+                    icm_proc = subprocess.Popen(
+                        [SOCAT, f"UNIX-LISTEN:{icm_host_sock},mode=0600,fork", f"EXEC:{icm_bin} serve"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=icm_log,
+                        stderr=subprocess.STDOUT,
+                    )
+                    icm_log.close()
+                    for _ in range(40):
+                        if os.path.exists(icm_host_sock):
+                            icm_forward = True
+                            break
+                        if icm_proc.poll() is not None:
+                            break
+                        time.sleep(0.05)
+                    if not icm_forward:
+                        print("luna-vm: warning: host icm socat bridge failed to start", file=sys.stderr)
+                        terminate_proc(icm_proc, timeout=2)
+                        icm_proc = None
+
+                # host-side socat TLS bridge 2 tailnet vmauth (read-only enforced server-side by vmauth)
+                metrics_host, metrics_port = resolve_metrics_target()
+                if metrics_host:
+                    metrics_log = open(os.path.join(runtime_dir, "metrics-bridge.log"), "wb")
+                    metrics_proc = subprocess.Popen(
+                        [
+                            SOCAT,
+                            f"UNIX-LISTEN:{metrics_host_sock},mode=0600,fork",
+                            f"OPENSSL:{metrics_host}:{metrics_port},cafile={CA_BUNDLE},snihost={metrics_host}",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=metrics_log,
+                        stderr=subprocess.STDOUT,
+                    )
+                    metrics_log.close()
+                    for _ in range(40):
+                        if os.path.exists(metrics_host_sock):
+                            metrics_forward = True
+                            break
+                        if metrics_proc.poll() is not None:
+                            break
+                        time.sleep(0.05)
+                    if not metrics_forward:
+                        print("luna-vm: warning: host metrics socat bridge failed to start", file=sys.stderr)
+                        terminate_proc(metrics_proc, timeout=2)
+                        metrics_proc = None
+            else:
+                password, opencode_password_file = get_remote_opencode_password(state_dir)
+                stage_remote_meta(meta_dir, workdir, password)
+                allow = remote_proxy_allowlist()
+                allow_path = os.path.join(runtime_dir, "proxy-allow.json")
+                with open(allow_path, "w", encoding="utf-8") as f:
+                    json.dump(allow, f)
+                proxy_port = find_free_port()
+                proxy_logf = open(proxy_log_path, "wb")
+                proxy_proc = subprocess.Popen(
+                    [sys.executable, sys.argv[0], "--_proxy", str(proxy_port), allow_path, proxy_log_path],
                     stdin=subprocess.DEVNULL,
-                    stdout=metrics_log,
+                    stdout=proxy_logf,
                     stderr=subprocess.STDOUT,
                 )
-                metrics_log.close()
-                for _ in range(40):
-                    if os.path.exists(metrics_host_sock):
-                        metrics_forward = True
+                proxy_logf.close()
+                proxy_ok = False
+                for _ in range(50):
+                    if proxy_proc.poll() is not None:
                         break
-                    if metrics_proc.poll() is not None:
+                    try:
+                        socket.create_connection(("127.0.0.1", proxy_port), 0.2).close()
+                        proxy_ok = True
                         break
-                    time.sleep(0.05)
-                if not metrics_forward:
-                    print("luna-vm: warning: host metrics socat bridge failed to start", file=sys.stderr)
-                    terminate_proc(metrics_proc, timeout=2)
-                    metrics_proc = None
+                    except OSError:
+                        time.sleep(0.1)
+                if not proxy_ok:
+                    msg = "luna-vm: remote egress proxy failed to start"
+                    report_ready(f"err:{msg}")
+                    sys.exit(msg)
+                env_host_port = os.environ.get("LUNA_VM_REMOTE_OPENCODE_PORT", "").strip()
+                opencode_host_port = int(env_host_port) if env_host_port else find_free_port()
+                bridge_forward_opts += [
+                    "-R",
+                    f"127.0.0.1:{PROXY_GUEST_PORT}:127.0.0.1:{proxy_port}",
+                    "-L",
+                    f"127.0.0.1:{opencode_host_port}:127.0.0.1:{REMOTE_OPENCODE_PORT}",
+                ]
 
-            bridge_forward_opts = []
             if icm_forward:
                 bridge_forward_opts += ["-R", f"{ICM_GUEST_SOCK}:{icm_host_sock}"]
             if metrics_forward:
                 bridge_forward_opts += ["-R", f"{METRICS_GUEST_SOCK}:{metrics_host_sock}"]
 
-            env_path = os.path.join(meta_dir, "env")
-            with open(env_path, "w", encoding="utf-8") as f:
-                for var in (
-                    "ANTHROPIC_API_KEY",
-                    "OP_SERVICE_ACCOUNT_TOKEN",
-                    "ANTHROPIC_MODEL",
-                    "ANTHROPIC_SMALL_FAST_MODEL",
-                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                ):
-                    val = os.environ.get(var, "")
-                    if val:
-                        f.write(f"export {var}={shlex.quote(val)}\n")
-                if not os.environ.get("OP_SERVICE_ACCOUNT_TOKEN"):
-                    op_ref = os.environ.get("LUNA_VM_OP_REF", DEFAULT_OP_REF).strip()
-                    if op_ref and op_ref.lower() not in ("none", "0", "false"):
-                        try:
-                            op_val = subprocess.check_output(
-                                ["op", "read", op_ref], text=True, stderr=subprocess.PIPE
-                            ).strip()
-                            if op_val:
-                                f.write(f"export OP_SERVICE_ACCOUNT_TOKEN={shlex.quote(op_val)}\n")
-                        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-                            print(f"luna-vm: warning: could not read {op_ref} via op: {exc}", file=sys.stderr)
-            os.chmod(env_path, 0o600)
-
-            stage_meta(meta_dir, workdir, extra_shares)
+            if not is_remote:
+                env_path = os.path.join(meta_dir, "env")
+                with open(env_path, "w", encoding="utf-8") as f:
+                    for var in (
+                        "ANTHROPIC_API_KEY",
+                        "OP_SERVICE_ACCOUNT_TOKEN",
+                        "ANTHROPIC_MODEL",
+                        "ANTHROPIC_SMALL_FAST_MODEL",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                    ):
+                        val = os.environ.get(var, "")
+                        if val:
+                            f.write(f"export {var}={shlex.quote(val)}\n")
+                    if not os.environ.get("OP_SERVICE_ACCOUNT_TOKEN"):
+                        op_ref = os.environ.get("LUNA_VM_OP_REF", DEFAULT_OP_REF).strip()
+                        if op_ref and op_ref.lower() not in ("none", "0", "false"):
+                            try:
+                                op_val = subprocess.check_output(
+                                    ["op", "read", op_ref], text=True, stderr=subprocess.PIPE
+                                ).strip()
+                                if op_val:
+                                    f.write(f"export OP_SERVICE_ACCOUNT_TOKEN={shlex.quote(op_val)}\n")
+                            except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+                                print(f"luna-vm: warning: could not read {op_ref} via op: {exc}", file=sys.stderr)
+                os.chmod(env_path, 0o600)
+                stage_meta(meta_dir, workdir, extra_shares)
 
             home = os.path.expanduser("~")
             project_slug = workdir.replace("/", "-")
-            memory_dir = os.path.join(home, ".claude", "projects", project_slug, "memory")
-            os.makedirs(memory_dir, exist_ok=True)
-            memory_dir = os.path.realpath(memory_dir)
+            if is_remote:
+                dummy_workspace_dir = os.path.join(runtime_dir, "empty-workspace")
+                dummy_memory_dir = os.path.join(runtime_dir, "empty-memory")
+                os.makedirs(dummy_workspace_dir, exist_ok=True)
+                os.makedirs(dummy_memory_dir, exist_ok=True)
+                runner_workspace = dummy_workspace_dir
+                runner_memory = dummy_memory_dir
+            else:
+                memory_dir = os.path.join(home, ".claude", "projects", project_slug, "memory")
+                os.makedirs(memory_dir, exist_ok=True)
+                memory_dir = os.path.realpath(memory_dir)
+                runner_workspace = workdir
+                runner_memory = memory_dir
 
             runner_script = os.path.join(runtime_dir, "run-vm")
             with open(MICROVM_RUN, "r", encoding="utf-8") as f:
                 runner_text = f.read()
             runner_text = (
                 runner_text.replace("/var/empty/luna-vm-persist.img", persist_img)
-                .replace("/var/empty/luna-vm-workspace", workdir)
+                .replace("/var/empty/luna-vm-workspace", runner_workspace)
                 .replace("/var/empty/luna-vm-meta", meta_dir)
-                .replace("/var/empty/luna-vm-memory", memory_dir)
+                .replace("/var/empty/luna-vm-memory", runner_memory)
                 .replace("virtio-serial,stdio", f"virtio-serial,logFilePath={runtime_dir}/console.log")
             )
+            if is_remote:
+                runner_text = re.sub(
+                    r"--device \x27\\\x27\x27virtio-net[^\x27]*\x27\\\x27\x27\s*",
+                    "",
+                    runner_text,
+                )
             extra_vfkit_devices = [
                 f"--device {quote_in_bash_c(f'virtio-vsock,port=2222,socketURL={ssh_sock},connect')}",
             ]
@@ -1139,19 +1649,108 @@ writers.writePython3Bin "luna-vm"
 
             bridge_proc = start_bridge()
 
-            # sync brain, mcp configs (luna-icm-mcp), and herdr integrations once at boot
-            sync_res = subprocess.run(
-                [SSH, *ssh_opts, "luna@localhost", SYNC_CMD],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-            if sync_res.returncode != 0:
-                msg = f"luna-vm: guest sync failed:\n{sync_res.stdout}"
-                report_ready(f"err:{msg}")
-                sys.exit(msg)
+            def guest_run(cmd):
+                return subprocess.run(
+                    [SSH, *ssh_opts, "luna@localhost", cmd],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
 
-            write_ssh_config(state_dir, ssh_sock, ssh_key)
+            if is_remote:
+                time.sleep(0.5)
+                if bridge_proc is None or bridge_proc.poll() is not None:
+                    bridge_err = ""
+                    bpath = os.path.join(runtime_dir, "ssh-bridge.log")
+                    if os.path.isfile(bpath):
+                        with open(bpath, "r", encoding="utf-8", errors="replace") as f:
+                            bridge_err = f.read()
+                    msg = f"luna-vm: remote ssh bridge failed to start:\n{bridge_err}"
+                    report_ready(f"err:{msg}")
+                    sys.exit(msg)
+                ws_check = guest_run("find /persist/workspace -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null")
+                if ws_check.returncode != 0:
+                    msg = f"luna-vm: remote workspace check failed:\n{ws_check.stdout}"
+                    report_ready(f"err:{msg}")
+                    sys.exit(msg)
+                if ws_check.stdout.strip():
+                    if fresh:
+                        clr = guest_run("find /persist/workspace -mindepth 1 -delete")
+                        if clr.returncode != 0:
+                            msg = f"luna-vm: could not clear remote workspace:\n{clr.stdout}"
+                            report_ready(f"err:{msg}")
+                            sys.exit(msg)
+                    else:
+                        msg = "luna-vm: remote workspace copy already exists at /persist/workspace; pass --fresh to replace it"
+                        report_ready(f"err:{msg}")
+                        sys.exit(msg)
+                tar_proc = subprocess.Popen(
+                    ["tar", "-C", workdir, "-cf", "-", "."],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                extract = subprocess.run(
+                    [SSH, *ssh_opts, "luna@localhost", "tar -C /workspace -xf -"],
+                    stdin=tar_proc.stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                tar_proc.stdout.close()
+                tar_stderr = tar_proc.stderr.read().decode(errors="replace") if tar_proc.stderr else ""
+                tar_rc = tar_proc.wait()
+                if tar_rc != 0 or extract.returncode != 0:
+                    msg = f"luna-vm: remote workspace copy failed (tar {tar_rc}, extract {extract.returncode}): {tar_stderr}{extract.stdout}"
+                    report_ready(f"err:{msg}")
+                    sys.exit(msg)
+                sync_res = guest_run(SYNC_REMOTE_CMD)
+                if sync_res.returncode != 0:
+                    msg = f"luna-vm: remote guest sync failed:\n{sync_res.stdout}"
+                    report_ready(f"err:{msg}")
+                    sys.exit(msg)
+                guest_run("[ -r /run/luna-meta/env ] && . /run/luna-meta/env; timeout 60 /run/current-system/sw/bin/icm recall warmup --limit 1 >/dev/null 2>&1 || true")
+                serve_cmd = (
+                    "export PATH=/run/current-system/sw/bin:$PATH:/usr/bin:/bin; "
+                    "cd /workspace; "
+                    "[ -r /run/luna-meta/env ] && . /run/luna-meta/env; "
+                    ". /run/luna-meta/opencode-serve.env || exit 1; "
+                    "rm -f /tmp/opencode-serve.pid; "
+                    "nohup setsid opencode serve --hostname 127.0.0.1 --port "
+                    + str(REMOTE_OPENCODE_PORT)
+                    + " > /tmp/opencode-serve.log 2>&1 < /dev/null & pid=$!; echo $pid > /tmp/opencode-serve.pid"
+                )
+                guest_run(serve_cmd)
+                ready_opencode = False
+                deadline = time.time() + 30
+                while time.time() < deadline:
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", opencode_host_port, timeout=1)
+                        conn.request("GET", "/")
+                        resp = conn.getresponse()
+                        resp.read(1)
+                        conn.close()
+                        ready_opencode = True
+                        break
+                    except Exception:
+                        time.sleep(0.2)
+                if not ready_opencode:
+                    log_res = guest_run("tail -40 /tmp/opencode-serve.log 2>/dev/null")
+                    msg = f"luna-vm: opencode serve did not come up:\n{log_res.stdout}"
+                    report_ready(f"err:{msg}")
+                    sys.exit(msg)
+            else:
+                sync_res = subprocess.run(
+                    [SSH, *ssh_opts, "luna@localhost", SYNC_CMD],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                if sync_res.returncode != 0:
+                    msg = f"luna-vm: guest sync failed:\n{sync_res.stdout}"
+                    report_ready(f"err:{msg}")
+                    sys.exit(msg)
+
+            write_ssh_config(state_dir, ssh_sock, ssh_key, profile=profile)
             state_data = {
                 "pid": os.getpid(),
                 "vm_pid": vm_proc.pid,
@@ -1159,8 +1758,13 @@ writers.writePython3Bin "luna-vm"
                 "workdir": workdir,
                 "extra_shares": extra_shares,
                 "daemon": daemon,
+                "profile": profile,
                 "icm_forward": icm_forward,
                 "metrics_forward": metrics_forward,
+                "proxy_port": proxy_port,
+                "proxy_log": proxy_log_path if is_remote else "",
+                "opencode_host_port": opencode_host_port,
+                "opencode_password_file": opencode_password_file,
             }
             tmp_state = state_file + ".tmp"
             with open(tmp_state, "w", encoding="utf-8") as f:
@@ -1183,14 +1787,21 @@ writers.writePython3Bin "luna-vm"
             cleanup()
 
 
-    def start_daemon(state_dir, workdir, extra_shares, persist_size):
+    def start_daemon(state_dir, workdir, extra_shares, persist_size, profile="normal", fresh=False):
         existing = load_running_state(state_dir)
         if existing:
+            existing_profile = existing.get("profile", "normal")
+            if existing_profile != profile:
+                sys.exit(
+                    f"luna-vm: a {existing_profile} luna-vm is already running; run 'luna-vm down' first"
+                )
             if os.path.realpath(existing["workdir"]) != os.path.realpath(workdir):
                 sys.exit(
                     f"luna-vm: already running on {existing['workdir']} (requested {workdir}).\n"
                     "Run 'luna-vm down' first to switch workspaces."
                 )
+            if profile == "remote" and fresh:
+                sys.exit("luna-vm: remote VM is already running; run 'luna-vm down' before --fresh")
             return existing, False
 
         os.makedirs(state_dir, exist_ok=True)
@@ -1205,6 +1816,8 @@ writers.writePython3Bin "luna-vm"
                     "extra_shares": extra_shares,
                     "persist_size": persist_size,
                     "ready_file": ready_file,
+                    "profile": profile,
+                    "fresh": fresh,
                 },
                 f,
             )
@@ -1275,23 +1888,53 @@ writers.writePython3Bin "luna-vm"
         if not state:
             print("luna-vm: not running")
             sys.exit(1)
+        prof = state.get("profile", "normal")
         bridges = []
         if state.get("icm_forward"):
             bridges.append("icm")
         if state.get("metrics_forward"):
             bridges.append("metrics")
         mode_str = "daemon" if state.get("daemon") else "foreground"
-        print(f"luna-vm: running ({mode_str}, pid {state['pid']})")
-        print(f"  workspace:  {state['workdir']}")
-        for s in state.get("extra_shares", []):
-            ro = ":ro" if s.get("readOnly") else ""
-            print(f"  share:      {s['mountPoint']} -> {s['hostPath']}{ro}")
-        print(f"  bridges:    {', '.join(bridges) if bridges else 'none'}")
-        print(f"  ssh config: {os.path.join(state_dir, 'ssh_config')} (Host luna-sandbox)")
+        print(f"luna-vm: running ({mode_str}, profile {prof}, pid {state['pid']})")
+        if prof == "remote":
+            print(f"  workspace:  /workspace (VM-local copy of {state['workdir']})")
+            print(f"  opencode:   http://127.0.0.1:{state.get('opencode_host_port')} (password file: {state.get('opencode_password_file')})")
+            print(f"  egress:     host proxy 127.0.0.1:{state.get('proxy_port')} (log: {state.get('proxy_log')})")
+            print(f"  ssh config: {os.path.join(state_dir, 'ssh_config-remote')} (Host luna-sandbox, host-only debug)")
+        else:
+            print(f"  workspace:  {state['workdir']}")
+            for s in state.get("extra_shares", []):
+                ro = ":ro" if s.get("readOnly") else ""
+                print(f"  share:      {s['mountPoint']} -> {s['hostPath']}{ro}")
+            print(f"  bridges:    {', '.join(bridges) if bridges else 'none'}")
+            print(f"  ssh config: {os.path.join(state_dir, 'ssh_config')} (Host luna-sandbox)")
 
 
     def main():
-        mode, workdir, share_specs, persist_size, claude_args, supervise_spec = parse_args(sys.argv[1:])
+        if len(sys.argv) >= 2 and sys.argv[1] == "--_proxy":
+            if len(sys.argv) != 5:
+                sys.exit("luna-vm: --_proxy requires port allowlist log")
+            run_proxy(int(sys.argv[2]), sys.argv[3], sys.argv[4])
+            sys.exit(0)
+
+        (
+            mode,
+            workdir,
+            share_specs,
+            persist_size,
+            claude_args,
+            supervise_spec,
+            remote,
+            fresh,
+        ) = parse_args(sys.argv[1:])
+        profile = "remote" if remote else "normal"
+
+        if fresh and not remote:
+            sys.exit("luna-vm: --fresh is only valid with --remote")
+        if remote and mode not in ("opencode", "up", "attach", "down", "status"):
+            sys.exit("luna-vm: --remote only supports --opencode, up, attach, status, or down")
+        if remote and share_specs:
+            sys.exit("luna-vm: --remote cannot be combined with --share/--add-dir")
 
         xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
         state_dir = os.path.join(xdg_data, "luna-vm")
@@ -1306,6 +1949,8 @@ writers.writePython3Bin "luna-vm"
                 persist_size=spec["persist_size"],
                 daemon=True,
                 ready_file=spec["ready_file"],
+                profile=spec.get("profile", "normal"),
+                fresh=bool(spec.get("fresh", False)),
             )
             sys.exit(rc)
 
@@ -1320,12 +1965,20 @@ writers.writePython3Bin "luna-vm"
         if mode == "attach":
             if share_specs:
                 sys.exit("luna-vm: --share cannot be used with --attach (shares must be attached at VM boot)")
-            attach_vm(state_dir, claude_args)
+            attach_vm(state_dir, claude_args, remote=remote)
+            sys.exit(0)
 
-        if mode == "up":
+        if mode == "up" or (remote and mode == "opencode"):
             resolved_workdir = detect_workdir(workdir)
             extra_shares = resolve_shares(share_specs)
-            state, started = start_daemon(state_dir, resolved_workdir, extra_shares, persist_size)
+            state, started = start_daemon(
+                state_dir,
+                resolved_workdir,
+                extra_shares,
+                persist_size,
+                profile=profile,
+                fresh=fresh,
+            )
             if not started:
                 print(f"luna-vm: already running on {state['workdir']}", file=sys.stderr)
             print_status(state_dir)
@@ -1333,6 +1986,11 @@ writers.writePython3Bin "luna-vm"
 
         running = load_running_state(state_dir)
         if running is not None:
+            running_profile = running.get("profile", "normal")
+            if running_profile != profile:
+                sys.exit(
+                    f"luna-vm: a {running_profile} luna-vm is already running; run 'luna-vm down' first"
+                )
             attach_mode_to_running(running, mode, workdir, share_specs, claude_args)
 
         resolved_workdir = detect_workdir(workdir)
