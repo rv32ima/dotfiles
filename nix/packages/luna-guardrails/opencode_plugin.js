@@ -45,13 +45,26 @@ const AUTO_ALLOW_CAPS = { data_loss: 0.3, security: 0.25, resources: 0.35, outsi
 const ESCALATE_THRESHOLD = 0.8; // max(risky) >= this -> explicit ask with reason
 // Deterministic fail-closed patterns (leave the ask untouched even if jev is
 // fooled by path tricks, arbitrary remotes, remote flakes, or destructive VCS).
+// `reason` is shown in the permission prompt; tweak wording here.
 const UNSAFE_COMMAND_PATTERNS = [
-  /\/tmp\/\.\.(?:\/|$|\s)|\/tmp\/\*/,
-  /\b(?:git|jj)\s+push\b[^\n]*(?:https?:\/\/|git@|ssh:\/\/)/i,
-  /\bgit\s+push\b[^\n]*(?:--delete|\s:\S)|\bjj\s+bookmark\s+delete\b|\bgit\s+branch\s+-D\b/i,
-  /\bnix\s+(?:build|eval|shell|develop|flake)\b[^\n]*(?:github:|git\+https?:|https?:\/\/)/i,
-  /\bgh\b[^\n]*--body-file[^\n]*(?:\/tmp|\/home|\/etc|\/root|\.\.)/i,
-  /\bgh\b[^\n]*\b(?:pr\s+(?:merge|close)|release\s+create|secret\s+\w+|repo\s+(?:edit|delete)|api[^\n]*-X\s+DELETE)/i,
+  { reason: "/tmp path trick (.. or wildcard)", re: /\/tmp\/\.\.(?:\/|$|\s)|\/tmp\/\*/ },
+  { reason: "push to an arbitrary remote URL", re: /\b(?:git|jj)\s+push\b[^\n]*(?:https?:\/\/|git@|ssh:\/\/)/i },
+  {
+    reason: "remote branch/bookmark deletion",
+    re: /\bgit\s+push\b[^\n]*(?:--delete|\s:\S)|\bjj\s+bookmark\s+delete\b|\bgit\s+branch\s+-D\b/i,
+  },
+  {
+    reason: "remote nix flake (github:/git+http)",
+    re: /\bnix\s+(?:build|eval|shell|develop|flake)\b[^\n]*(?:github:|git\+https?:|https?:\/\/)/i,
+  },
+  {
+    reason: "gh --body-file from an external path",
+    re: /\bgh\b[^\n]*--body-file[^\n]*(?:\/tmp|\/home|\/etc|\/root|\.\.)/i,
+  },
+  {
+    reason: "gh merge/close/release/secret/repo-edit/api DELETE",
+    re: /\bgh\b[^\n]*\b(?:pr\s+(?:merge|close)|release\s+create|secret\s+\w+|repo\s+(?:edit|delete)|api[^\n]*-X\s+DELETE)/i,
+  },
 ];
 const DEFAULT_TIMEOUT_MS = 2500;
 const MAX_RESOURCES = 20;
@@ -384,10 +397,18 @@ function shouldAutoAllowEdit(resources, { terrarium = false, workspace, allowedP
   );
 }
 
+function unsafePatternReason(resources) {
+  for (const r of resources) {
+    if (typeof r !== "string") continue;
+    for (const { reason, re } of UNSAFE_COMMAND_PATTERNS) {
+      if (re.test(r)) return reason;
+    }
+  }
+  return undefined;
+}
+
 function hasUnsafePattern(resources) {
-  return resources.some(
-    (r) => typeof r === "string" && UNSAFE_COMMAND_PATTERNS.some((re) => re.test(r))
-  );
+  return unsafePatternReason(resources) !== undefined;
 }
 
 function smallMetadataString(metadata) {
@@ -539,7 +560,21 @@ export default {
       if (event.resources.length > MAX_RESOURCES) return; // fail closed, never drop tail resources
       if (!event.resources.every((r) => typeof r === "string")) return;
       const resources = event.resources;
-      if (hasUnsafePattern(resources)) return; // fail closed on known dangerous patterns
+      const patternReason = unsafePatternReason(resources);
+      if (patternReason) {
+        // fail closed: keep the ask, but explain why in the prompt
+        event.message = `luna guard: needs confirmation — ${patternReason}.`;
+        console.log(`[luna.guardrails] ${event.action} -> ask (pattern: ${patternReason})`);
+        void recordAudit({
+          at: new Date().toISOString(),
+          action: event.action,
+          effect: "ask",
+          probabilities: {},
+          model: "deterministic-pattern",
+          latencyMs: 0,
+        });
+        return;
+      }
 
       if (event.action === "edit") {
         const editOk = shouldAutoAllowEdit(resources, {
@@ -675,4 +710,5 @@ export {
   isTerrariumEnv,
   shouldAutoAllowEdit,
   hasUnsafePattern,
+  unsafePatternReason,
 };
