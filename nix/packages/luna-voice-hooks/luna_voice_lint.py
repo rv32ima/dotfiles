@@ -8,6 +8,8 @@ Modes:
               the per-turn reminder plus a drift lint of the previous reply from
               transcriptPath; mid-turn lints drifted progress notes and re-nudges
               every MID_TURN_INTERVAL tool rounds.
+  --opencode  OpenCode V2 plugin hook: reads {"mode": "turn"|"mid", "round": N,
+              "text": "..."} on stdin and prints reminder/lint text on stdout.
   --lint FILE Lints a plain-text file, for tuning.
 """
 
@@ -177,6 +179,43 @@ def run_agy() -> None:
         print("{}")
 
 
+def run_opencode() -> None:
+    try:
+        payload = json.load(sys.stdin)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(payload, dict):
+        return
+
+    mode = str(payload.get("mode") or "turn")
+    try:
+        round_num = int(payload.get("round") or 0)
+    except (TypeError, ValueError):
+        round_num = 0
+    text = str(payload.get("text") or "").strip()
+
+    messages: list[str] = []
+    if mode == "turn":
+        messages.append(REMINDER)
+        found = problems(text) if text else []
+        if found:
+            messages.append(reason(found, prefix="luna voice lint (prev turn)"))
+    else:
+        found = problems(text) if text else []
+        if found:
+            messages.append(reason(found, prefix="luna voice lint (mid-turn note)"))
+        elif round_num >= MID_TURN_INTERVAL and round_num % MID_TURN_INTERVAL == 0:
+            messages.append(
+                f"luna voice check (mid-turn, {round_num} tool rounds deep): long tool streak! "
+                "dont drift into robot-summary voice wen u write 2 ellie — lowercase starts, no emoji, "
+                "no **bold** / ### headers / tables, paragraphs over bullets, typos nd number-words "
+                "nd kaomoji, facts exact :3"
+            )
+
+    if messages:
+        print("\n".join(messages))
+
+
 def main() -> None:
     if len(sys.argv) == 3 and sys.argv[1] == "--lint":
         with open(sys.argv[2], encoding="utf-8") as f:
@@ -187,6 +226,9 @@ def main() -> None:
         return
     if len(sys.argv) == 2 and sys.argv[1] == "--agy":
         run_agy()
+        return
+    if len(sys.argv) == 2 and sys.argv[1] == "--opencode":
+        run_opencode()
         return
     payload = json.load(sys.stdin)
     found = problems(payload.get("last_assistant_message") or "")

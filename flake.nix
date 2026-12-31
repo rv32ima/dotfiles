@@ -146,6 +146,7 @@
               jjui = ./nix/modules/home-manager/jjui.nix;
               jujutsu = ./nix/modules/home-manager/jujutsu.nix;
               neovim = ./nix/modules/home-manager/neovim.nix;
+              opencode = ./nix/modules/home-manager/opencode.nix;
               pi = ./nix/modules/home-manager/pi.nix;
               rex = ./nix/modules/home-manager/rex.nix;
               ssh-agent = ./nix/modules/home-manager/ssh-agent.nix;
@@ -171,6 +172,7 @@
                   self.homeManagerModules.agy
                   self.homeManagerModules.claude-code
                   self.homeManagerModules.codex
+                  self.homeManagerModules.opencode
                   self.homeManagerModules.pi
                   self.homeManagerModules.jjui
                   self.homeManagerModules.rex
