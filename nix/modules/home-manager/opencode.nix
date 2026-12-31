@@ -22,6 +22,31 @@ let
       "serve"
     ];
   };
+
+  halogenProviderEntry = {
+    name = "Halogen";
+    package = "@ai-sdk/openai-compatible";
+    settings = {
+      baseURL = "https://llm.tail09d5b.ts.net/v1";
+      apiKey = "{file:~/.config/halogen/api-key}";
+    };
+    models."qwen3.8-flash-next" = {
+      name = "Qwen 3.8 Flash Next (Halogen)";
+      limit = {
+        context = 262144;
+        output = 16384;
+      };
+      capabilities = {
+        tools = true;
+        input = [
+          "text"
+          "image"
+        ];
+        output = [ "text" ];
+        reasoning.supported = true;
+      };
+    };
+  };
 in
 {
   home.packages = [
@@ -57,6 +82,19 @@ in
       [[ -s "$oc_json" ]] || current='{}'
       merged=$(${pkgs.jq}/bin/jq --argjson icm ${lib.escapeShellArg (builtins.toJSON icmOpencodeEntry)} \
         '.mcp = ((.mcp // {}) | .servers = ((.servers // {}) + { icm: $icm }))' <<<"$current")
+      run ${pkgs.bash}/bin/bash -c 'printf "%s\n" "$1" > "$2"' _ "$merged" "$oc_json"
+    ''
+  );
+
+  # personal halogen llm (svc:llm on experimental-skin); gated on lunaVmEnabled like claude-halogen
+  home.activation.opencodeHalogenProvider = lib.mkIf lunaVmEnabled (
+    lib.hm.dag.entryAfter [ "linkGeneration" "opencodeIcmMcp" ] ''
+      oc_json="${config.home.homeDirectory}/.config/opencode/opencode.json"
+      run mkdir -p "$(dirname "$oc_json")"
+      current=$(cat "$oc_json" 2>/dev/null || echo '{}')
+      [[ -s "$oc_json" ]] || current='{}'
+      merged=$(${pkgs.jq}/bin/jq --argjson halogen ${lib.escapeShellArg (builtins.toJSON halogenProviderEntry)} \
+        '.providers = ((.providers // {}) + { halogen: $halogen })' <<<"$current")
       run ${pkgs.bash}/bin/bash -c 'printf "%s\n" "$1" > "$2"' _ "$merged" "$oc_json"
     ''
   );

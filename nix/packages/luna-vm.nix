@@ -383,6 +383,13 @@ writers.writePython3Bin "luna-vm"
         if os.path.isfile(title_sh):
             shutil.copyfile(title_sh, os.path.join(meta_dir, "gemini-title.sh"))
 
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+        halogen_key = os.path.join(xdg_cfg, "halogen", "api-key")
+        if os.path.isfile(halogen_key):
+            dst = os.path.join(meta_dir, "halogen-api-key")
+            shutil.copyfile(halogen_key, dst)
+            os.chmod(dst, 0o600)
+
         trusted_workspaces = ["/workspace", *(s["mountPoint"] for s in extra_shares)]
         settings_json = os.path.join(home, ".gemini", "antigravity-cli", "settings.json")
         if os.path.isfile(settings_json):
@@ -529,6 +536,36 @@ writers.writePython3Bin "luna-vm"
         printf '%s\n' "$existing" | jq --arg cmd "$icm_proxy" \
           '.mcp = ((.mcp // {}) | .servers = ((.servers // {}) + { icm: { type: "local", protocol: "legacy", command: [$cmd] } }))' \
           > "$oc_json.tmp" && mv -f "$oc_json.tmp" "$oc_json"
+      fi
+      # wire host-staged halogen api key nd opencode halogen provider wen available
+      if [ -r /run/luna-meta/halogen-api-key ]; then
+        install -Dm600 /run/luna-meta/halogen-api-key "$HOME/.config/halogen/api-key"
+        oc_json="$HOME/.config/opencode/opencode.json"
+        existing=$(cat "$oc_json" 2>/dev/null || echo "{}")
+        [ -n "$existing" ] || existing="{}"
+        printf '%s\n' "$existing" | jq '
+          .providers = ((.providers // {}) + {
+            halogen: {
+              name: "Halogen",
+              package: "@ai-sdk/openai-compatible",
+              settings: {
+                baseURL: "https://llm.tail09d5b.ts.net/v1",
+                apiKey: "{file:~/.config/halogen/api-key}"
+              },
+              models: {
+                "qwen3.8-flash-next": {
+                  name: "Qwen 3.8 Flash Next (Halogen)",
+                  limit: { context: 262144, output: 16384 },
+                  capabilities: {
+                    tools: true,
+                    input: ["text", "image"],
+                    output: ["text"],
+                    reasoning: { supported: true }
+                  }
+                }
+              }
+            }
+          })' > "$oc_json.tmp" && mv -f "$oc_json.tmp" "$oc_json"
       fi
       # install herdr integrations idempotently (after copying gemini-config nd codex hooks so nothing gets clobbered)
       if command -v herdr >/dev/null 2>&1; then
