@@ -16,6 +16,7 @@
 //   - /tmp and mounted extra-share paths count as inside/scratch
 
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { posix } from "node:path";
 
 const EXTRA_SHARES_MANIFEST = "/run/luna-meta/extra-shares.json";
@@ -308,6 +309,34 @@ function loadAllowedPaths(manifestPath = EXTRA_SHARES_MANIFEST) {
   return loadAllowedShareInfo(manifestPath).allowedPaths;
 }
 
+/** Parse `jj workspace list -T 'name ++ "\t" ++ root ++ "\n"'` output into roots. */
+function parseJjWorkspaceList(out) {
+  if (typeof out !== "string") return [];
+  const roots = [];
+  for (const line of out.split(/\r?\n/)) {
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const clean = sanitizeAllowedPath(line.slice(tab + 1));
+    if (clean && !roots.includes(clean)) roots.push(clean);
+  }
+  return roots;
+}
+
+/** All jj workspace roots of the repo containing `cwd`, or [] if jj is unavailable. */
+function loadJjWorkspaceRoots(cwd, runner = execFileSync) {
+  if (typeof cwd !== "string" || !cwd) return [];
+  try {
+    const out = runner(
+      "jj",
+      ["workspace", "list", "-T", 'name ++ "\\t" ++ root ++ "\\n"'],
+      { cwd, timeout: 1500, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+    );
+    return parseJjWorkspaceList(String(out ?? ""));
+  } catch {
+    return [];
+  }
+}
+
 function hasUnsafePattern(resources) {
   return resources.some(
     (r) => typeof r === "string" && UNSAFE_COMMAND_PATTERNS.some((re) => re.test(r))
@@ -419,8 +448,18 @@ export default {
       return;
     }
 
-    // manifest is immutable for the life of the VM boot; read once at setup
-    const allowedInfo = loadAllowedShareInfo();
+    // manifest is immutable for the life of the VM boot; read once at setup.
+    // jj workspace roots (this repo's other workspaces) are inside too, so
+    // working in a jj workspace doesn't flag every command as outside.
+    const shareInfo = loadAllowedShareInfo();
+    const allowedPaths = [...shareInfo.allowedPaths];
+    const addAllowed = (p) => {
+      const clean = sanitizeAllowedPath(p);
+      if (clean && !allowedPaths.includes(clean) && allowedPaths.length < MAX_ALLOWED_PATHS) allowedPaths.push(clean);
+    };
+    addAllowed(ctx.location?.directory);
+    for (const root of loadJjWorkspaceRoots(ctx.location?.directory)) addAllowed(root);
+    const allowedInfo = { allowedPaths, readOnlyPaths: shareInfo.readOnlyPaths };
 
     let lastWarn = { at: 0, msg: "" };
     const warn = (msg) => {
@@ -556,6 +595,8 @@ export {
   collectModelIds,
   loadAllowedPaths,
   loadAllowedShareInfo,
+  parseJjWorkspaceList,
+  loadJjWorkspaceRoots,
   sanitizeAllowedPath,
   hasUnsafePattern,
 };

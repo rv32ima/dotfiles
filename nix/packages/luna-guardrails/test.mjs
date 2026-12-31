@@ -11,6 +11,8 @@ import plugin, {
   collectModelIds,
   loadAllowedPaths,
   loadAllowedShareInfo,
+  parseJjWorkspaceList,
+  loadJjWorkspaceRoots,
   sanitizeAllowedPath,
   hasUnsafePattern,
   AUTO_ALLOW_CAPS,
@@ -597,6 +599,41 @@ test("loadAllowedPaths includes /tmp + /private/tmp and extra share mount points
   }
 });
 
+test("parseJjWorkspaceList extracts and sanitizes jj workspace roots", () => {
+  const out = [
+    "default\t/workspaces/.dotfiles",
+    "guardrails\t/home/luna/workspaces/guardrails",
+    "remote\t/tmp/opencode/luna-vm-remote",
+    "bad\t/",
+    "traversal\t/workspaces/../etc",
+    "relative\tfoo/bar",
+    "dup\t/workspaces/.dotfiles/",
+    "",
+    "notabline",
+  ].join("\n");
+  assert.deepEqual(parseJjWorkspaceList(out), [
+    "/workspaces/.dotfiles",
+    "/home/luna/workspaces/guardrails",
+    "/tmp/opencode/luna-vm-remote",
+  ]);
+  assert.deepEqual(parseJjWorkspaceList(null), []);
+});
+
+test("loadJjWorkspaceRoots calls jj workspace list and tolerates failures", () => {
+  let seen;
+  const runner = (bin, args, opts) => {
+    seen = { bin, args, cwd: opts.cwd };
+    return "default\t/workspaces/.dotfiles\nguardrails\t/home/luna/workspaces/guardrails\n";
+  };
+  const roots = loadJjWorkspaceRoots("/workspaces/.dotfiles", runner);
+  assert.deepEqual(roots, ["/workspaces/.dotfiles", "/home/luna/workspaces/guardrails"]);
+  assert.equal(seen.bin, "jj");
+  assert.deepEqual(seen.args.slice(0, 2), ["workspace", "list"]);
+  assert.equal(seen.cwd, "/workspaces/.dotfiles");
+  assert.deepEqual(loadJjWorkspaceRoots("/nope", () => { throw new Error("no jj"); }), []);
+  assert.deepEqual(loadJjWorkspaceRoots("", runner), []);
+});
+
 test("sanitizeAllowedPath edge cases", () => {
   assert.equal(sanitizeAllowedPath("/workspaces/ok/"), "/workspaces/ok");
   assert.equal(sanitizeAllowedPath("/"), undefined);
@@ -678,6 +715,7 @@ test("state sent to jev includes allowedPaths (/tmp + shares) and readOnlyPaths 
   assert.ok(Array.isArray(seenState.allowedPaths));
   assert.equal(seenState.allowedPaths.includes("/tmp"), true);
   assert.equal(seenState.allowedPaths.includes("/private/tmp"), true);
+  assert.equal(seenState.allowedPaths.includes("/workspace"), true); // ctx.location.directory
   for (const p of seenState.allowedPaths) {
     assert.equal(p.startsWith("/"), true);
     assert.notEqual(p, "/");
