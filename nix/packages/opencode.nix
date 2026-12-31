@@ -6,6 +6,7 @@
   autoPatchelfHook,
   unzip,
   versionCheckHook,
+  writableTmpDirAsHomeHook,
 }:
 let
   version = "2.7.0";
@@ -54,7 +55,11 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     runHook postInstall
   '';
 
-  nativeInstallCheckInputs = [ versionCheckHook ];
+  nativeInstallCheckInputs = [
+    versionCheckHook
+    writableTmpDirAsHomeHook
+  ];
+  versionCheckKeepEnvironment = [ "HOME" ];
   doInstallCheck = true;
 
   meta = {
