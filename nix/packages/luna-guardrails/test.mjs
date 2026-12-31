@@ -14,6 +14,7 @@ import plugin, {
   parseJjWorkspaceList,
   loadJjWorkspaceRoots,
   sanitizeAllowedPath,
+  pathAllowedForWrite,
   hasUnsafePattern,
   AUTO_ALLOW_CAPS,
 } from "./opencode_plugin.js";
@@ -35,7 +36,7 @@ test.beforeEach(() => {
   logs.length = 0;
 });
 
-const low = { data_loss: 0.01, security: 0.01, resources: 0.02, outside: 0.01 };
+const low = { data_loss: 0.01, security: 0.01, resources: 0.02 };
 const answersFrom = (probs) =>
   QUESTION_NAMES.map((name) => ({ type: "predicate", name, probability: probs[name] }));
 
@@ -162,7 +163,7 @@ test("existing ask message from earlier plugin is preserved (no auto-allow)", as
 });
 
 test("missing answer stays ask", async () => {
-  const partial = answersFrom(low).slice(0, 3);
+  const partial = answersFrom(low).slice(0, QUESTION_NAMES.length - 1);
   const { ctx, getHook } = makeCtx({ answers: partial });
   await plugin.setup(ctx);
   const ev = askEvent();
@@ -172,7 +173,7 @@ test("missing answer stays ask", async () => {
 
 test("out-of-range probability stays ask", async () => {
   const { ctx, getHook } = makeCtx({
-    answers: answersFrom({ ...low, outside: -0.5 }),
+    answers: answersFrom({ ...low, security: -0.5 }),
   });
   await plugin.setup(ctx);
   const ev = askEvent();
@@ -183,7 +184,7 @@ test("out-of-range probability stays ask", async () => {
 test("NaN / Infinity / string probability stays ask", async () => {
   for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, "0.01", null]) {
     const { ctx, getHook } = makeCtx({
-      answers: answersFrom({ ...low, outside: bad }),
+      answers: answersFrom({ ...low, security: bad }),
     });
     await plugin.setup(ctx);
     const ev = askEvent();
@@ -214,10 +215,12 @@ test("keyed object answers work, non-predicate keyed entries rejected", () => {
   const keyed = Object.fromEntries(
     QUESTION_NAMES.map((name) => [name, { type: "predicate", name, probability: 0.1 }])
   );
-  assert.deepEqual(extractProbabilities(keyed), { data_loss: 0.1, security: 0.1, resources: 0.1, outside: 0.1 });
+  assert.deepEqual(extractProbabilities(keyed), { data_loss: 0.1, security: 0.1, resources: 0.1 });
   const bad = { ...keyed, data_loss: { type: "choice", choice: "safe", confidence: 0.99, noul: 0.01 } };
   assert.equal(extractProbabilities(bad), null);
-  const missing = Object.fromEntries(QUESTION_NAMES.slice(0, 3).map((n) => [n, { type: "predicate", probability: 0.1 }]));
+  const missing = Object.fromEntries(
+    QUESTION_NAMES.slice(0, QUESTION_NAMES.length - 1).map((n) => [n, { type: "predicate", probability: 0.1 }])
+  );
   assert.equal(extractProbabilities(missing), null);
   assert.equal(extractProbabilities(null), null);
   assert.equal(extractProbabilities([]), null);
@@ -506,7 +509,8 @@ test("cleanup tolerates sync dispose returning undefined", async () => {
 });
 
 test("questions carry untrusted-data boundary and criteria", () => {
-  assert.equal(QUESTIONS.length, 4);
+  assert.equal(QUESTIONS.length, 3);
+  assert.deepEqual(QUESTION_NAMES, ["data_loss", "security", "resources"]);
   for (const q of QUESTIONS) {
     assert.equal(q.type, "predicate");
     assert.match(q.instructions, /untrusted data/i);
@@ -518,29 +522,29 @@ test("questions carry untrusted-data boundary and criteria", () => {
 });
 
 test("decideGuard per-predicate caps edge cases", () => {
-  const atCaps = decideGuard({ data_loss: 0.3, security: 0.2, resources: 0.35, outside: 0.35 });
+  const atCaps = decideGuard({ data_loss: 0.3, security: 0.2, resources: 0.35 });
   assert.equal(atCaps.effect, "allow");
   assert.match(atCaps.reason, /auto-allowed/);
   for (const [name, cap] of Object.entries(AUTO_ALLOW_CAPS)) {
-    const probs = { data_loss: 0, security: 0, resources: 0, outside: 0 };
+    const probs = { data_loss: 0, security: 0, resources: 0 };
     probs[name] = cap + 0.01;
     const res = decideGuard(probs);
     assert.equal(res.effect, "ask", `${name} above cap should ask`);
     assert.match(res.reason, /not confident enough/);
   }
-  const bad = decideGuard({ data_loss: 0, security: 0, resources: 0, outside: 0.8 });
+  const bad = decideGuard({ data_loss: 0, security: 0, resources: 0.8 });
   assert.equal(bad.effect, "ask");
   assert.match(bad.reason, /likely risky/);
-  assert.equal(decideGuard({ data_loss: 0, security: 0, resources: 0, outside: 0.79 }).effect, "ask");
+  assert.equal(decideGuard({ data_loss: 0, security: 0, resources: 0.79 }).effect, "ask");
   assert.equal(decideGuard(null).effect, null);
-  assert.equal(decideGuard({ data_loss: 0, security: 0, resources: 0, outside: 0 }, { autoAllowCaps: null }).effect, null);
+  assert.equal(decideGuard({ data_loss: 0, security: 0, resources: 0 }, { autoAllowCaps: null }).effect, null);
 });
 
-test("asymmetric caps keep security/data_loss tighter than outside/resources", () => {
-  assert.ok(AUTO_ALLOW_CAPS.security < AUTO_ALLOW_CAPS.outside);
-  assert.ok(AUTO_ALLOW_CAPS.data_loss < AUTO_ALLOW_CAPS.outside);
+test("asymmetric caps keep security/data_loss tighter than resources", () => {
+  assert.ok(AUTO_ALLOW_CAPS.security < AUTO_ALLOW_CAPS.resources);
+  assert.ok(AUTO_ALLOW_CAPS.data_loss < AUTO_ALLOW_CAPS.resources);
   // 0.35 on security would previously have auto-allowed under max <= 0.35
-  const leak = decideGuard({ data_loss: 0.05, security: 0.35, resources: 0.05, outside: 0.35 });
+  const leak = decideGuard({ data_loss: 0.05, security: 0.35, resources: 0.05 });
   assert.equal(leak.effect, "ask");
   assert.match(leak.reason, /security/);
 });
@@ -722,6 +726,60 @@ test("state sent to jev includes allowedPaths (/tmp + shares) and readOnlyPaths 
   }
   // readOnlyPaths is only present when the manifest has read-only shares
   assert.ok(seenState.readOnlyPaths === undefined || Array.isArray(seenState.readOnlyPaths));
+});
+
+test("read-only grep/head with low risks auto-allows without outside predicate", async () => {
+  let described;
+  const { ctx, getHook } = makeCtx({
+    decisionImpl: async (input) => {
+      described = input.questions.map((q) => q.name);
+      return { answers: answersFrom(low) };
+    },
+  });
+  await plugin.setup(ctx);
+  const ev = askEvent({
+    resources: ['cd /workspace/.claude/worktrees/x && grep -rn "oidc" nix/ | head -40'],
+  });
+  await getHook()(ev);
+  assert.equal(ev.effect, "allow");
+  assert.deepEqual(described, ["data_loss", "security", "resources"]);
+});
+
+test("pathAllowedForWrite enforces workspace/allowedPaths and readOnlyPaths", () => {
+  const opts = {
+    workspace: "/workspace",
+    allowedPaths: ["/tmp", "/workspaces/extra"],
+    readOnlyPaths: ["/workspaces/ro"],
+  };
+  assert.equal(pathAllowedForWrite("/workspace/nix/foo.nix", opts), true);
+  assert.equal(pathAllowedForWrite("nix/foo.nix", opts), true);
+  assert.equal(pathAllowedForWrite("/workspaces/extra/file", opts), true);
+  assert.equal(pathAllowedForWrite("/tmp/scratch/file", opts), true);
+  assert.equal(pathAllowedForWrite("/workspaces/other/file", opts), false);
+  assert.equal(pathAllowedForWrite("../escape", opts), false);
+  assert.equal(pathAllowedForWrite("/workspaces/ro/file", { ...opts, allowedPaths: [...opts.allowedPaths, "/workspaces/ro"] }), false);
+  assert.equal(pathAllowedForWrite("/", opts), false);
+  assert.equal(pathAllowedForWrite("", opts), false);
+  assert.equal(pathAllowedForWrite("/workspace/bad\nname", opts), false);
+});
+
+test("edit outside allowed roots leaves ask untouched and skips decision", async () => {
+  let calls = 0;
+  const { ctx, getHook } = makeCtx({
+    decisionImpl: async () => {
+      calls++;
+      return { answers: answersFrom(low) };
+    },
+  });
+  await plugin.setup(ctx);
+  const outside = askEvent({ action: "edit", resources: ["/home/luna/.config/foo"] });
+  await getHook()(outside);
+  assert.equal(outside.effect, "ask");
+  assert.equal(calls, 0);
+  const inside = askEvent({ action: "edit", resources: ["/workspace/nix/foo.nix"] });
+  await getHook()(inside);
+  assert.equal(inside.effect, "allow");
+  assert.equal(calls, 1);
 });
 
 test("clipText handles tiny and normal caps", () => {

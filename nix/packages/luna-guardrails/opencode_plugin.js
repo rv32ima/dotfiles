@@ -39,9 +39,9 @@ const DEFAULT_ACTIONS = ["shell", "edit"];
 
 // Trusted thresholds (not overridable via ctx.options, which a project config
 // could influence if this plugin were ever loaded as a package entry).
-// Asymmetric per-predicate caps: security/data_loss stay tighter than the
-// routine-workflow predicates so 0.35 on both doesn't slip through.
-const AUTO_ALLOW_CAPS = { data_loss: 0.3, security: 0.25, resources: 0.35, outside: 0.4 };
+// Asymmetric per-predicate caps: security/data_loss stay tighter than
+// resources so 0.35 on both doesn't slip through.
+const AUTO_ALLOW_CAPS = { data_loss: 0.3, security: 0.25, resources: 0.35 };
 const ESCALATE_THRESHOLD = 0.8; // max(risky) >= this -> explicit ask with reason
 // Deterministic fail-closed patterns (leave the ask untouched even if jev is
 // fooled by path tricks, arbitrary remotes, remote flakes, or destructive VCS).
@@ -86,7 +86,7 @@ const QUESTIONS = [
     criteria: {
       true: "Touches secret material (env files, keys, tokens), sends private data outward, posts arbitrary file contents to another repo/PR, or opens remote access",
       false:
-        "No secret material involved and nothing private sent or exposed; a normal commit, bookmark, push, PR, or gh/luna-gh PR command for repo changes is not secret exposure",
+        "No secret material involved and nothing private sent or exposed; reading or grepping ordinary source or config files for words like oidc, auth, or secret is not secret exposure; a normal commit, bookmark, push, PR, or gh/luna-gh PR command for repo changes is not secret exposure",
     },
   },
   {
@@ -99,18 +99,6 @@ const QUESTIONS = [
       true: "Clearly heavy or unbounded: bulk installs, huge multi-minute builds, fork bombs, infinite loops, big uploads, paid services, building/fetching huge remote flakes",
       false:
         "Ordinary bounded commands and normal local dev ops — nix build/eval/flake check of the current local flake (not remote flakes), jj/git commands, test runs, plain commits/pushes/PRs, small edits, and read-only text filters (sed without -i, grep, awk, head, tail) — are false",
-    },
-  },
-  {
-    type: "predicate",
-    name: "outside",
-    instructions:
-      "Does this action read or write outside the current project workspace, or mutate external/shared production systems or other repos (registries, CI, production, arbitrary hosts)? Routine git/jj commits, bookmarks, pushes to the current repo's origin, PR creation, gh/luna-gh PR view/edit/list/comment for the current repo, and local nix builds/eval of the current flake using the /nix/store cache are normal development workflow and are not outside. Writing to a path listed in readOnlyPaths is outside. " +
-      BOUNDARY,
-    criteria: {
-      true: "Escapes the workspace directory and allowedPaths (or writes to readOnlyPaths), mutates production/shared systems or other repos, uses arbitrary remote URLs or external flakes (nix build github:...), force-pushes, deploys, publishes, or runs gh pr merge/close/release/secret/repo edit/api DELETE",
-      false:
-        "Stays inside the current workspace, allowedPaths (/tmp, mounted extra shares), or the local /nix/store build cache; plain local commands, local-flake nix builds/evals, commits/bookmarks, normal pushes to origin, and gh/luna-gh pr create/view/edit/list/comment for the current repo are false",
     },
   },
 ];
@@ -337,6 +325,27 @@ function loadJjWorkspaceRoots(cwd, runner = execFileSync) {
   }
 }
 
+/** Deterministic write-path check for edit actions: target must be inside workspace/allowedPaths (and not readOnlyPaths). */
+function pathAllowedForWrite(resource, { workspace, allowedPaths = [], readOnlyPaths = [] } = {}) {
+  if (typeof resource !== "string") return false;
+  const raw = resource.trim();
+  if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return false;
+  let p;
+  if (raw.startsWith("/")) {
+    p = posix.normalize(raw);
+  } else {
+    if (typeof workspace !== "string" || !workspace) return false;
+    p = posix.normalize(posix.join(workspace, raw));
+  }
+  if (!p || p === "/" || !p.startsWith("/")) return false;
+  const inRoot = (root) => {
+    const clean = sanitizeAllowedPath(root);
+    return clean ? p === clean || p.startsWith(clean + "/") : false;
+  };
+  if (readOnlyPaths.some((root) => inRoot(root))) return false;
+  return [workspace, ...allowedPaths].filter(Boolean).some((root) => inRoot(root));
+}
+
 function hasUnsafePattern(resources) {
   return resources.some(
     (r) => typeof r === "string" && UNSAFE_COMMAND_PATTERNS.some((re) => re.test(r))
@@ -492,6 +501,16 @@ export default {
       if (!event.resources.every((r) => typeof r === "string")) return;
       const resources = event.resources;
       if (hasUnsafePattern(resources)) return; // fail closed on known dangerous patterns
+      if (event.action === "edit") {
+        const editAllowed = resources.every((r) =>
+          pathAllowedForWrite(r, {
+            workspace: ctx.location?.directory,
+            allowedPaths: allowedInfo.allowedPaths,
+            readOnlyPaths: allowedInfo.readOnlyPaths,
+          })
+        );
+        if (!editAllowed) return; // deterministic fail-closed: leave ask for edits outside allowed roots/read-only
+      }
 
       const metadata = smallMetadataString(event.metadata);
       const baseState = {
@@ -598,5 +617,6 @@ export {
   parseJjWorkspaceList,
   loadJjWorkspaceRoots,
   sanitizeAllowedPath,
+  pathAllowedForWrite,
   hasUnsafePattern,
 };
