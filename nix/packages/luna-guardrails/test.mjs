@@ -16,6 +16,8 @@ import plugin, {
   sanitizeAllowedPath,
   pathAllowedForWrite,
   isSensitiveEditPath,
+  isTerrariumEnv,
+  shouldAutoAllowEdit,
   hasUnsafePattern,
   AUTO_ALLOW_CAPS,
 } from "./opencode_plugin.js";
@@ -787,6 +789,23 @@ test("edits outside workspace, sensitive files, and readOnly stay ask without de
     assert.equal(ev.message, undefined, res);
   }
   assert.equal(calls, 0);
+});
+
+test("terrarium allows all edits, host stays path+sensitive checked", () => {
+  const opts = {
+    workspace: "/workspaces/.dotfiles",
+    allowedPaths: ["/tmp"],
+    readOnlyPaths: ["/workspaces/ro"],
+  };
+  assert.equal(isTerrariumEnv("/nonexistent/manifest.json"), false);
+  assert.equal(shouldAutoAllowEdit(["/etc/passwd"], { ...opts, terrarium: true }), true);
+  assert.equal(shouldAutoAllowEdit(["/workspaces/.dotfiles/.env"], { ...opts, terrarium: true }), true);
+  assert.equal(shouldAutoAllowEdit(["/workspaces/ro/x"], { ...opts, terrarium: true }), true);
+  assert.equal(shouldAutoAllowEdit(["/etc/passwd"], { ...opts, terrarium: false }), false);
+  assert.equal(shouldAutoAllowEdit(["/workspaces/.dotfiles/.env"], { ...opts, terrarium: false }), false);
+  assert.equal(shouldAutoAllowEdit(["/workspaces/ro/x"], { ...opts, terrarium: false }), false);
+  assert.equal(shouldAutoAllowEdit(["src/x.js"], { ...opts, terrarium: false }), true);
+  assert.equal(shouldAutoAllowEdit([], { ...opts, terrarium: true }), false);
 });
 
 test("clipText handles tiny and normal caps", () => {

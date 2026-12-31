@@ -15,7 +15,7 @@
 //   - logs verdicts only, never raw commands, user text, or provider error text
 //   - /tmp and mounted extra-share paths count as inside/scratch
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { posix } from "node:path";
 
@@ -365,6 +365,25 @@ function isSensitiveEditPath(resource) {
   return typeof resource === "string" && SENSITIVE_EDIT_RE.test(resource.trim());
 }
 
+function isTerrariumEnv(manifestPath = EXTRA_SHARES_MANIFEST) {
+  return existsSync(manifestPath);
+}
+
+/**
+ * Edit gating: inside luna-sandbox (the terrarium) the VM is the isolation
+ * boundary, so every edit is fine — no jev call, no path/sensitive checks.
+ * On the host, require an allowed non-readOnly write path and skip sensitive
+ * files (.env, keys, secrets, .git/config).
+ */
+function shouldAutoAllowEdit(resources, { terrarium = false, workspace, allowedPaths = [], readOnlyPaths = [] } = {}) {
+  if (!Array.isArray(resources) || resources.length === 0) return false;
+  if (terrarium) return true;
+  return (
+    resources.every((r) => pathAllowedForWrite(r, { workspace, allowedPaths, readOnlyPaths })) &&
+    !resources.some(isSensitiveEditPath)
+  );
+}
+
 function hasUnsafePattern(resources) {
   return resources.some(
     (r) => typeof r === "string" && UNSAFE_COMMAND_PATTERNS.some((re) => re.test(r))
@@ -479,6 +498,7 @@ export default {
     // manifest is immutable for the life of the VM boot; read once at setup.
     // jj workspace roots (this repo's other workspaces) are inside too, so
     // working in a jj workspace doesn't flag every command as outside.
+    const terrarium = isTerrariumEnv();
     const shareInfo = loadAllowedShareInfo();
     const allowedPaths = [...shareInfo.allowedPaths];
     const addAllowed = (p) => {
@@ -522,24 +542,24 @@ export default {
       if (hasUnsafePattern(resources)) return; // fail closed on known dangerous patterns
 
       if (event.action === "edit") {
-        const writeOk = resources.every((r) =>
-          pathAllowedForWrite(r, {
-            workspace: ctx.location?.directory,
-            allowedPaths: allowedInfo.allowedPaths,
-            readOnlyPaths: allowedInfo.readOnlyPaths,
-          })
-        );
-        if (!writeOk) return; // fail closed: edits outside allowed roots or read-only shares stay ask
-        if (resources.some(isSensitiveEditPath)) return; // sensitive files (.env, keys, secrets) stay ask
+        const editOk = shouldAutoAllowEdit(resources, {
+          terrarium,
+          workspace: ctx.location?.directory,
+          allowedPaths: allowedInfo.allowedPaths,
+          readOnlyPaths: allowedInfo.readOnlyPaths,
+        });
+        if (!editOk) return; // outside/readOnly/sensitive on host stay ask
         event.effect = "allow";
-        event.message = "luna guard: auto-allowed routine workspace edit.";
-        console.log("[luna.guardrails] edit -> allow (workspace path, deterministic)");
+        event.message = terrarium
+          ? "luna guard: auto-allowed edit in terrarium."
+          : "luna guard: auto-allowed routine workspace edit.";
+        console.log(`[luna.guardrails] edit -> allow (${terrarium ? "terrarium" : "workspace path"}, deterministic)`);
         void recordAudit({
           at: new Date().toISOString(),
           action: "edit",
           effect: "allow",
           probabilities: {},
-          model: "deterministic-path",
+          model: terrarium ? "deterministic-terrarium" : "deterministic-path",
           latencyMs: 0,
         });
         return;
@@ -652,5 +672,7 @@ export {
   sanitizeAllowedPath,
   pathAllowedForWrite,
   isSensitiveEditPath,
+  isTerrariumEnv,
+  shouldAutoAllowEdit,
   hasUnsafePattern,
 };
