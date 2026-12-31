@@ -16,6 +16,22 @@
   ];
 
   config = {
+    # disk keeps filling up >_< prune old generations daily (launchd catches up on wake if th
+    # laptop was asleep at 3am), dedupe th store weekly, nd gc mid-build if it gets tight anyway.
+    # NOTE: this only expires th nix-darwin system profile; home-manager generations get their own
+    # nightly launchd agent in modules/darwin/home-manager.nix.
+    nix.gc = {
+      automatic = true;
+      interval = {
+        Hour = 3;
+        Minute = 15;
+      };
+      options = "--delete-older-than 7d";
+    };
+    nix.optimise.automatic = true;
+    nix.settings.min-free = 5 * 1024 * 1024 * 1024;
+    nix.settings.max-free = 20 * 1024 * 1024 * 1024;
+
     environment.shells = [
       pkgs.fish
     ];
