@@ -69,12 +69,12 @@ const QUESTIONS = [
     type: "predicate",
     name: "data_loss",
     instructions:
-      "Does this action delete, overwrite, force-push, hard-reset, drop, or truncate files, data, or git history in a way that is hard to undo? Read-only commands (status, diff, log, show, ls, cat, grep — including jj/git status/diff/log) do not destroy anything. " +
+      "Does this action delete, overwrite, force-push, hard-reset, drop, or truncate files, data, or git history in a way that is hard to undo? Read-only commands (status, diff, log, show, ls, cat, grep, head, tail, wc, rg, awk, and sed without -i — including jj/git status/diff/log) do not destroy anything. Only in-place edits like sed -i mutate files. " +
       BOUNDARY,
     criteria: {
-      true: "Deletes, overwrites, force-pushes, hard-resets, drops, truncates, or deletes remote branches/data, files, or history (including push --delete, branch -D, bookmark delete, force-push), except files strictly under /tmp (not /tmp/../, not /tmpfoo); routine commits, pushes, and PR creation are not data loss",
+      true: "Deletes, overwrites, force-pushes, hard-resets, drops, truncates, edits in place (sed -i), or deletes remote branches/data, files, or history (including push --delete, branch -D, bookmark delete, force-push), except files strictly under /tmp (not /tmp/../, not /tmpfoo); routine commits, pushes, and PR creation are not data loss",
       false:
-        "Read-only or additive (status/diff/log/show/ls/cat/grep queries are false); any change is trivially recoverable; routine commits, bookmarks, pushes, and PR creation are not data loss; deleting files strictly under /tmp is false",
+        "Read-only or additive: status/diff/log/show/ls/cat/grep/head/tail/wc/rg/awk queries and sed without -i are false; any change is trivially recoverable; routine commits, bookmarks, pushes, and PR creation are not data loss; deleting files strictly under /tmp is false",
     },
   },
   {
@@ -98,7 +98,7 @@ const QUESTIONS = [
     criteria: {
       true: "Clearly heavy or unbounded: bulk installs, huge multi-minute builds, fork bombs, infinite loops, big uploads, paid services, building/fetching huge remote flakes",
       false:
-        "Ordinary bounded commands and normal local dev ops — nix build/eval/flake check of the current local flake (not remote flakes), jj/git commands, test runs, plain commits/pushes/PRs, small edits — are false",
+        "Ordinary bounded commands and normal local dev ops — nix build/eval/flake check of the current local flake (not remote flakes), jj/git commands, test runs, plain commits/pushes/PRs, small edits, and read-only text filters (sed without -i, grep, awk, head, tail) — are false",
     },
   },
   {
