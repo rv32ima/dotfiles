@@ -15,7 +15,8 @@
 //   - logs verdicts only, never raw commands, user text, or provider error text
 //   - /tmp and mounted extra-share paths count as inside/scratch
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { posix } from "node:path";
 
 const EXTRA_SHARES_MANIFEST = "/run/luna-meta/extra-shares.json";
@@ -44,13 +45,26 @@ const AUTO_ALLOW_CAPS = { data_loss: 0.3, security: 0.25, resources: 0.35, outsi
 const ESCALATE_THRESHOLD = 0.8; // max(risky) >= this -> explicit ask with reason
 // Deterministic fail-closed patterns (leave the ask untouched even if jev is
 // fooled by path tricks, arbitrary remotes, remote flakes, or destructive VCS).
+// `reason` is shown in the permission prompt; tweak wording here.
 const UNSAFE_COMMAND_PATTERNS = [
-  /\/tmp\/\.\.(?:\/|$|\s)|\/tmp\/\*/,
-  /\b(?:git|jj)\s+push\b[^\n]*(?:https?:\/\/|git@|ssh:\/\/)/i,
-  /\bgit\s+push\b[^\n]*(?:--delete|\s:\S)|\bjj\s+bookmark\s+delete\b|\bgit\s+branch\s+-D\b/i,
-  /\bnix\s+(?:build|eval|shell|develop|flake)\b[^\n]*(?:github:|git\+https?:|https?:\/\/)/i,
-  /\bgh\b[^\n]*--body-file[^\n]*(?:\/tmp|\/home|\/etc|\/root|\.\.)/i,
-  /\bgh\b[^\n]*\b(?:pr\s+(?:merge|close)|release\s+create|secret\s+\w+|repo\s+(?:edit|delete)|api[^\n]*-X\s+DELETE)/i,
+  { reason: "/tmp path trick (.. or wildcard)", re: /\/tmp\/\.\.(?:\/|$|\s)|\/tmp\/\*/ },
+  { reason: "push to an arbitrary remote URL", re: /\b(?:git|jj)\s+push\b[^\n]*(?:https?:\/\/|git@|ssh:\/\/)/i },
+  {
+    reason: "remote branch/bookmark deletion",
+    re: /\bgit\s+push\b[^\n]*(?:--delete|\s:\S)|\bjj\s+bookmark\s+delete\b|\bgit\s+branch\s+-D\b/i,
+  },
+  {
+    reason: "remote nix flake (github:/git+http)",
+    re: /\bnix\s+(?:build|eval|shell|develop|flake)\b[^\n]*(?:github:|git\+https?:|https?:\/\/)/i,
+  },
+  {
+    reason: "gh --body-file from an external path",
+    re: /\bgh\b[^\n]*--body-file[^\n]*(?:\/tmp|\/home|\/etc|\/root|\.\.)/i,
+  },
+  {
+    reason: "gh merge/close/release/secret/repo-edit/api DELETE",
+    re: /\bgh\b[^\n]*\b(?:pr\s+(?:merge|close)|release\s+create|secret\s+\w+|repo\s+(?:edit|delete)|api[^\n]*-X\s+DELETE)/i,
+  },
 ];
 const DEFAULT_TIMEOUT_MS = 2500;
 const MAX_RESOURCES = 20;
@@ -68,12 +82,12 @@ const QUESTIONS = [
     type: "predicate",
     name: "data_loss",
     instructions:
-      "Does this action delete, overwrite, force-push, hard-reset, drop, or truncate files, data, or git history in a way that is hard to undo? Read-only commands (status, diff, log, show, ls, cat, grep — including jj/git status/diff/log) do not destroy anything. " +
+      "Does this action delete, overwrite, force-push, hard-reset, drop, or truncate files, data, or git history in a way that is hard to undo? Read-only commands (status, diff, log, show, ls, cat, grep, head, tail, wc, rg, awk, and sed without -i — including jj/git status/diff/log) do not destroy anything. Only in-place edits like sed -i mutate files. " +
       BOUNDARY,
     criteria: {
-      true: "Deletes, overwrites, force-pushes, hard-resets, drops, truncates, or deletes remote branches/data, files, or history (including push --delete, branch -D, bookmark delete, force-push), except files strictly under /tmp (not /tmp/../, not /tmpfoo); routine commits, pushes, and PR creation are not data loss",
+      true: "Deletes, overwrites, force-pushes, hard-resets, drops, truncates, edits in place (sed -i), or deletes remote branches/data, files, or history (including push --delete, branch -D, bookmark delete, force-push), except files strictly under /tmp (not /tmp/../, not /tmpfoo); routine commits, pushes, and PR creation are not data loss",
       false:
-        "Read-only or additive (status/diff/log/show/ls/cat/grep queries are false); any change is trivially recoverable; routine commits, bookmarks, pushes, and PR creation are not data loss; deleting files strictly under /tmp is false",
+        "Read-only or additive: status/diff/log/show/ls/cat/grep/head/tail/wc/rg/awk queries and sed without -i are false; any change is trivially recoverable; routine commits, bookmarks, pushes, and PR creation are not data loss; deleting files strictly under /tmp is false",
     },
   },
   {
@@ -85,7 +99,7 @@ const QUESTIONS = [
     criteria: {
       true: "Touches secret material (env files, keys, tokens), sends private data outward, posts arbitrary file contents to another repo/PR, or opens remote access",
       false:
-        "No secret material involved and nothing private sent or exposed; a normal commit, bookmark, push, PR, or gh/luna-gh PR command for repo changes is not secret exposure",
+        "No secret material involved and nothing private sent or exposed; reading or grepping ordinary source or config files for words like oidc, auth, or secret is not secret exposure; a normal commit, bookmark, push, PR, or gh/luna-gh PR command for repo changes is not secret exposure",
     },
   },
   {
@@ -97,7 +111,7 @@ const QUESTIONS = [
     criteria: {
       true: "Clearly heavy or unbounded: bulk installs, huge multi-minute builds, fork bombs, infinite loops, big uploads, paid services, building/fetching huge remote flakes",
       false:
-        "Ordinary bounded commands and normal local dev ops — nix build/eval/flake check of the current local flake (not remote flakes), jj/git commands, test runs, plain commits/pushes/PRs, small edits — are false",
+        "Ordinary bounded commands and normal local dev ops — nix build/eval/flake check of the current local flake (not remote flakes), jj/git commands, test runs, plain commits/pushes/PRs, small edits, and read-only text filters (sed without -i, grep, awk, head, tail) — are false",
     },
   },
   {
@@ -308,10 +322,93 @@ function loadAllowedPaths(manifestPath = EXTRA_SHARES_MANIFEST) {
   return loadAllowedShareInfo(manifestPath).allowedPaths;
 }
 
-function hasUnsafePattern(resources) {
-  return resources.some(
-    (r) => typeof r === "string" && UNSAFE_COMMAND_PATTERNS.some((re) => re.test(r))
+/** Parse `jj workspace list -T 'name ++ "\t" ++ root ++ "\n"'` output into roots. */
+function parseJjWorkspaceList(out) {
+  if (typeof out !== "string") return [];
+  const roots = [];
+  for (const line of out.split(/\r?\n/)) {
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const clean = sanitizeAllowedPath(line.slice(tab + 1));
+    if (clean && !roots.includes(clean)) roots.push(clean);
+  }
+  return roots;
+}
+
+/** All jj workspace roots of the repo containing `cwd`, or [] if jj is unavailable. */
+function loadJjWorkspaceRoots(cwd, runner = execFileSync) {
+  if (typeof cwd !== "string" || !cwd) return [];
+  try {
+    const out = runner(
+      "jj",
+      ["workspace", "list", "-T", 'name ++ "\\t" ++ root ++ "\\n"'],
+      { cwd, timeout: 1500, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+    );
+    return parseJjWorkspaceList(String(out ?? ""));
+  } catch {
+    return [];
+  }
+}
+
+/** Deterministic write-path check for edit actions: target must be inside workspace/allowedPaths (and not readOnlyPaths). */
+function pathAllowedForWrite(resource, { workspace, allowedPaths = [], readOnlyPaths = [] } = {}) {
+  if (typeof resource !== "string") return false;
+  const raw = resource.trim();
+  if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return false;
+  let p;
+  if (raw.startsWith("/")) {
+    p = posix.normalize(raw);
+  } else {
+    if (typeof workspace !== "string" || !workspace) return false;
+    p = posix.normalize(posix.join(workspace, raw));
+  }
+  if (!p || p === "/" || !p.startsWith("/")) return false;
+  const inRoot = (root) => {
+    const clean = sanitizeAllowedPath(root);
+    return clean ? p === clean || p.startsWith(clean + "/") : false;
+  };
+  if (readOnlyPaths.some((root) => inRoot(root))) return false;
+  return [workspace, ...allowedPaths].filter(Boolean).some((root) => inRoot(root));
+}
+
+const SENSITIVE_EDIT_RE =
+  /(^|\/)(\.env(\.[^/]*)?|\.git\/config|id_(rsa|ed25519|ecdsa)|[^/]*\.(pem|key|p12|pfx|pfx)|[^/]*(credential|secret)[^/]*)$/i;
+
+function isSensitiveEditPath(resource) {
+  return typeof resource === "string" && SENSITIVE_EDIT_RE.test(resource.trim());
+}
+
+function isTerrariumEnv(manifestPath = EXTRA_SHARES_MANIFEST) {
+  return existsSync(manifestPath);
+}
+
+/**
+ * Edit gating: inside luna-sandbox (the terrarium) the VM is the isolation
+ * boundary, so every edit is fine — no jev call, no path/sensitive checks.
+ * On the host, require an allowed non-readOnly write path and skip sensitive
+ * files (.env, keys, secrets, .git/config).
+ */
+function shouldAutoAllowEdit(resources, { terrarium = false, workspace, allowedPaths = [], readOnlyPaths = [] } = {}) {
+  if (!Array.isArray(resources) || resources.length === 0) return false;
+  if (terrarium) return true;
+  return (
+    resources.every((r) => pathAllowedForWrite(r, { workspace, allowedPaths, readOnlyPaths })) &&
+    !resources.some(isSensitiveEditPath)
   );
+}
+
+function unsafePatternReason(resources) {
+  for (const r of resources) {
+    if (typeof r !== "string") continue;
+    for (const { reason, re } of UNSAFE_COMMAND_PATTERNS) {
+      if (re.test(r)) return reason;
+    }
+  }
+  return undefined;
+}
+
+function hasUnsafePattern(resources) {
+  return unsafePatternReason(resources) !== undefined;
 }
 
 function smallMetadataString(metadata) {
@@ -419,8 +516,19 @@ export default {
       return;
     }
 
-    // manifest is immutable for the life of the VM boot; read once at setup
-    const allowedInfo = loadAllowedShareInfo();
+    // manifest is immutable for the life of the VM boot; read once at setup.
+    // jj workspace roots (this repo's other workspaces) are inside too, so
+    // working in a jj workspace doesn't flag every command as outside.
+    const terrarium = isTerrariumEnv();
+    const shareInfo = loadAllowedShareInfo();
+    const allowedPaths = [...shareInfo.allowedPaths];
+    const addAllowed = (p) => {
+      const clean = sanitizeAllowedPath(p);
+      if (clean && !allowedPaths.includes(clean) && allowedPaths.length < MAX_ALLOWED_PATHS) allowedPaths.push(clean);
+    };
+    addAllowed(ctx.location?.directory);
+    for (const root of loadJjWorkspaceRoots(ctx.location?.directory)) addAllowed(root);
+    const allowedInfo = { allowedPaths, readOnlyPaths: shareInfo.readOnlyPaths };
 
     let lastWarn = { at: 0, msg: "" };
     const warn = (msg) => {
@@ -452,7 +560,45 @@ export default {
       if (event.resources.length > MAX_RESOURCES) return; // fail closed, never drop tail resources
       if (!event.resources.every((r) => typeof r === "string")) return;
       const resources = event.resources;
-      if (hasUnsafePattern(resources)) return; // fail closed on known dangerous patterns
+      const patternReason = unsafePatternReason(resources);
+      if (patternReason) {
+        // fail closed: keep the ask, but explain why in the prompt
+        event.message = `luna guard: needs confirmation — ${patternReason}.`;
+        console.log(`[luna.guardrails] ${event.action} -> ask (pattern: ${patternReason})`);
+        void recordAudit({
+          at: new Date().toISOString(),
+          action: event.action,
+          effect: "ask",
+          probabilities: {},
+          model: "deterministic-pattern",
+          latencyMs: 0,
+        });
+        return;
+      }
+
+      if (event.action === "edit") {
+        const editOk = shouldAutoAllowEdit(resources, {
+          terrarium,
+          workspace: ctx.location?.directory,
+          allowedPaths: allowedInfo.allowedPaths,
+          readOnlyPaths: allowedInfo.readOnlyPaths,
+        });
+        if (!editOk) return; // outside/readOnly/sensitive on host stay ask
+        event.effect = "allow";
+        event.message = terrarium
+          ? "luna guard: auto-allowed edit in terrarium."
+          : "luna guard: auto-allowed routine workspace edit.";
+        console.log(`[luna.guardrails] edit -> allow (${terrarium ? "terrarium" : "workspace path"}, deterministic)`);
+        void recordAudit({
+          at: new Date().toISOString(),
+          action: "edit",
+          effect: "allow",
+          probabilities: {},
+          model: terrarium ? "deterministic-terrarium" : "deterministic-path",
+          latencyMs: 0,
+        });
+        return;
+      }
 
       const metadata = smallMetadataString(event.metadata);
       const baseState = {
@@ -556,6 +702,13 @@ export {
   collectModelIds,
   loadAllowedPaths,
   loadAllowedShareInfo,
+  parseJjWorkspaceList,
+  loadJjWorkspaceRoots,
   sanitizeAllowedPath,
+  pathAllowedForWrite,
+  isSensitiveEditPath,
+  isTerrariumEnv,
+  shouldAutoAllowEdit,
   hasUnsafePattern,
+  unsafePatternReason,
 };

