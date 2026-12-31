@@ -15,6 +15,7 @@ stdenvNoCC.mkDerivation {
     root = ./.;
     fileset = lib.fileset.unions [
       ./opencode_plugin.js
+      ./opencode_tui_plugin.js
       ./test.mjs
       ./package.json
     ];
@@ -24,6 +25,7 @@ stdenvNoCC.mkDerivation {
   doCheck = true;
   checkPhase = ''
     runHook preCheck
+    node --check opencode_tui_plugin.js
     node --test test.mjs
     runHook postCheck
   '';
@@ -31,6 +33,7 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     install -Dm644 opencode_plugin.js "$out/share/luna-guardrails/opencode-plugin.js"
+    install -Dm644 opencode_tui_plugin.js "$out/share/luna-guardrails/opencode-tui-plugin.js"
     runHook postInstall
   '';
 

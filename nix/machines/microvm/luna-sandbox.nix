@@ -344,6 +344,10 @@
     environment.etc."luna-sandbox/opencode-guardrails-plugin.js".source =
       "${pkgs.rv32ima.luna-guardrails}/share/luna-guardrails/opencode-plugin.js";
 
+    # companion TUI toast plugin (shows permission reason as toast)
+    environment.etc."luna-sandbox/opencode-guardrails-tui-plugin.js".source =
+      "${pkgs.rv32ima.luna-guardrails}/share/luna-guardrails/opencode-tui-plugin.js";
+
     environment.etc."luna-sandbox-context.md".text = ''
       # my microvm terrarium (`luna-sandbox`) :3
 

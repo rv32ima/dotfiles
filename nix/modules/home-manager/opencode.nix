@@ -65,7 +65,20 @@ in
 
     ".config/opencode/plugins/luna-guardrails.js".source =
       "${guardrails}/share/luna-guardrails/opencode-plugin.js";
+
+    ".config/opencode/luna-guardrails-tui/tui.js".source =
+      "${guardrails}/share/luna-guardrails/opencode-tui-plugin.js";
   };
+
+  # cli.json is mutable (herdr writes it), so merge th guardrails TUI toast plugin on switch
+  home.activation.opencodeGuardrailsTui = lib.hm.dag.entryAfter [ "linkGeneration" ] ''
+    cli_json="${config.home.homeDirectory}/.config/opencode/cli.json"
+    run mkdir -p "$(dirname "$cli_json")"
+    current=$(cat "$cli_json" 2>/dev/null || echo '{}')
+    [[ -s "$cli_json" ]] || current='{}'
+    merged=$(${pkgs.jq}/bin/jq '.plugins = ((.plugins // []) | if index("./luna-guardrails-tui") then . else . + ["./luna-guardrails-tui"] end)' <<<"$current")
+    run ${pkgs.bash}/bin/bash -c 'printf "%s\n" "$1" > "$2"' _ "$merged" "$cli_json"
+  '';
 
   # ~/.config/opencode/opencode.json is mutable runtime state, so merge th icm mcp entry on switch
   home.activation.opencodeIcmMcp = lib.mkIf icmEnabled (

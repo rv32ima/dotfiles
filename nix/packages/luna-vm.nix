@@ -987,6 +987,15 @@ writers.writePython3Bin "luna-vm"
         mkdir -p ~/.config/opencode/plugins
         cp -f /etc/luna-sandbox/opencode-guardrails-plugin.js ~/.config/opencode/plugins/luna-guardrails.js
       fi
+      if [ -r /etc/luna-sandbox/opencode-guardrails-tui-plugin.js ]; then
+        mkdir -p ~/.config/opencode/luna-guardrails-tui
+        cp -f /etc/luna-sandbox/opencode-guardrails-tui-plugin.js ~/.config/opencode/luna-guardrails-tui/tui.js
+      fi
+      cli_json="$HOME/.config/opencode/cli.json"
+      mkdir -p "$(dirname "$cli_json")"
+      existing=$(cat "$cli_json" 2>/dev/null || echo "{}")
+      [ -n "$existing" ] || existing="{}"
+      printf '%s\n' "$existing" | jq '.plugins = ((.plugins // []) | if index("./luna-guardrails-tui") then . else . + ["./luna-guardrails-tui"] end)' > "$cli_json.tmp" 2>/dev/null && mv -f "$cli_json.tmp" "$cli_json" || rm -f "$cli_json.tmp"
       voice_agy=""" + shlex.quote(VOICE_AGY_GUEST) + r"""
       if [ -x "$voice_agy" ]; then
         agy_hooks="$HOME/.gemini/config/hooks.json"
@@ -1095,6 +1104,15 @@ writers.writePython3Bin "luna-vm"
         mkdir -p ~/.config/opencode/plugins
         cp -f /etc/luna-sandbox/opencode-guardrails-plugin.js ~/.config/opencode/plugins/luna-guardrails.js
       fi
+      if [ -r /etc/luna-sandbox/opencode-guardrails-tui-plugin.js ]; then
+        mkdir -p ~/.config/opencode/luna-guardrails-tui
+        cp -f /etc/luna-sandbox/opencode-guardrails-tui-plugin.js ~/.config/opencode/luna-guardrails-tui/tui.js
+      fi
+      cli_json="$HOME/.config/opencode/cli.json"
+      mkdir -p "$(dirname "$cli_json")"
+      existing=$(cat "$cli_json" 2>/dev/null || echo "{}")
+      [ -n "$existing" ] || existing="{}"
+      printf '%s\n' "$existing" | jq '.plugins = ((.plugins // []) | if index("./luna-guardrails-tui") then . else . + ["./luna-guardrails-tui"] end)' > "$cli_json.tmp" 2>/dev/null && mv -f "$cli_json.tmp" "$cli_json" || rm -f "$cli_json.tmp"
       export PATH="$PATH:/usr/bin:/bin"
     """
 
