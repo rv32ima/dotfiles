@@ -1,20 +1,29 @@
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <time.h>
 #include <fstream>
 #include <netinet/in.h>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/types.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
+
+constexpr int MAX_CHILDREN = 64;
+constexpr int AUTH_TIMEOUT_MS = 2000;
+constexpr int SEND_TIMEOUT_SEC = 30;
+constexpr size_t MIN_TOKEN_LEN = 32;
 
 bool constant_time_eq(const std::string & a, const std::string & b)
 {
@@ -28,11 +37,46 @@ bool constant_time_eq(const std::string & a, const std::string & b)
     return diff == 0;
 }
 
-bool read_exact_with_timeout(int fd, std::string & out, size_t len)
+long long now_monotonic_ms()
+{
+    struct timespec ts{};
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return static_cast<long long>(ts.tv_sec) * 1000LL + static_cast<long long>(ts.tv_nsec) / 1000000LL;
+}
+
+// Read exactly len bytes with a single hard wall-clock deadline so a slowloris
+// client can't stretch auth across many per-recv timeout windows.
+bool read_exact_with_deadline(int fd, std::string & out, size_t len, int timeout_ms)
 {
     out.resize(len);
     size_t got = 0;
+    const long long deadline = now_monotonic_ms() + timeout_ms;
     while (got < len) {
+        long long remaining = deadline - now_monotonic_ms();
+        if (remaining <= 0) {
+            return false;
+        }
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, static_cast<int>(remaining));
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (pr == 0) {
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLNVAL)) {
+            return false;
+        }
+        if (!(pfd.revents & (POLLIN | POLLHUP))) {
+            continue;
+        }
         ssize_t n = ::recv(fd, out.data() + got, len - got, 0);
         if (n < 0) {
             if (errno == EINTR) {
@@ -91,6 +135,12 @@ int connect_unix(const std::string & path)
 
 void splice_loop(int client_fd, int daemon_fd)
 {
+    struct timeval send_tv{};
+    send_tv.tv_sec = SEND_TIMEOUT_SEC;
+    send_tv.tv_usec = 0;
+    ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &send_tv, sizeof(send_tv));
+    ::setsockopt(daemon_fd, SOL_SOCKET, SO_SNDTIMEO, &send_tv, sizeof(send_tv));
+
     char buf[65536];
     bool client_open = true;
     bool daemon_open = true;
@@ -140,13 +190,8 @@ void splice_loop(int client_fd, int daemon_fd)
 
 void handle_client(int client_fd, const std::string & expected_token, const std::string & unix_path)
 {
-    struct timeval tv{};
-    tv.tv_sec = 2;
-    tv.tv_usec = 0;
-    ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
     std::string line;
-    if (!read_exact_with_timeout(client_fd, line, expected_token.size() + 1)) {
+    if (!read_exact_with_deadline(client_fd, line, expected_token.size() + 1, AUTH_TIMEOUT_MS)) {
         return;
     }
     if (line.back() != '\n') {
@@ -156,10 +201,6 @@ void handle_client(int client_fd, const std::string & expected_token, const std:
     if (!constant_time_eq(line, expected_token)) {
         return;
     }
-
-    tv.tv_sec = 0;
-    tv.tv_usec = 0;
-    ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     int daemon_fd = connect_unix(unix_path);
     if (daemon_fd < 0) {
@@ -171,6 +212,20 @@ void handle_client(int client_fd, const std::string & expected_token, const std:
     ::close(daemon_fd);
 }
 
+void reap_children(int & active_children)
+{
+    while (true) {
+        pid_t pid = ::waitpid(-1, nullptr, WNOHANG);
+        if (pid > 0) {
+            if (active_children > 0) {
+                --active_children;
+            }
+            continue;
+        }
+        break;
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv)
@@ -180,19 +235,33 @@ int main(int argc, char ** argv)
         return 2;
     }
 
-    int port = std::atoi(argv[1]);
+    char * endptr = nullptr;
+    errno = 0;
+    long port_long = std::strtol(argv[1], &endptr, 10);
+    if (errno != 0 || endptr == argv[1] || *endptr != '\0' || port_long < 1 || port_long > 65535) {
+        std::fprintf(stderr, "invalid port '%s' (expected 1..65535)\n", argv[1]);
+        return 2;
+    }
+    int port = static_cast<int>(port_long);
     std::string unix_path = argv[2];
     std::string token_file = argv[3];
 
-    std::ifstream tf(token_file);
     std::string token;
-    if (!std::getline(tf, token) || token.empty()) {
-        std::fprintf(stderr, "failed to read token from %s\n", token_file.c_str());
-        return 1;
+    {
+        std::ifstream tf(token_file);
+        if (!std::getline(tf, token) || token.size() < MIN_TOKEN_LEN) {
+            std::fprintf(
+                stderr,
+                "failed to read token (min %zu chars) from %s\n",
+                MIN_TOKEN_LEN,
+                token_file.c_str()
+            );
+            return 1;
+        }
     }
+    // token stream is closed here so forked children never inherit its fd
 
     std::signal(SIGPIPE, SIG_IGN);
-    std::signal(SIGCHLD, SIG_IGN);
 
     int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
@@ -212,19 +281,43 @@ int main(int argc, char ** argv)
         std::perror("bind");
         return 1;
     }
-    if (::listen(listen_fd, 64) < 0) {
+    if (::listen(listen_fd, MAX_CHILDREN) < 0) {
         std::perror("listen");
         return 1;
     }
 
+    int active_children = 0;
     while (true) {
+        reap_children(active_children);
+
+        struct pollfd pfd{};
+        pfd.fd = listen_fd;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, 1000);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            std::perror("poll");
+            return 1;
+        }
+        if (pr == 0 || !(pfd.revents & POLLIN)) {
+            continue;
+        }
+
         int client_fd = ::accept(listen_fd, nullptr, nullptr);
         if (client_fd < 0) {
-            if (errno == EINTR) {
+            if (errno == EINTR || errno == ECONNABORTED) {
                 continue;
             }
             std::perror("accept");
             return 1;
+        }
+
+        reap_children(active_children);
+        if (active_children >= MAX_CHILDREN) {
+            ::close(client_fd);
+            continue;
         }
 
         pid_t pid = ::fork();
@@ -233,7 +326,12 @@ int main(int argc, char ** argv)
             handle_client(client_fd, token, unix_path);
             ::close(client_fd);
             _exit(0);
+        } else if (pid < 0) {
+            std::perror("fork");
+            ::close(client_fd);
+            continue;
         }
+        ++active_children;
         ::close(client_fd);
     }
 }

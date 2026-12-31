@@ -9,15 +9,44 @@
 #include "lix/libutil/file-descriptor.hh"
 #include "lix/libutil/result.hh"
 
+#include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <utility>
 
 namespace nix {
+
+namespace {
+
+bool isLoopbackAddr(const struct sockaddr * sa)
+{
+    if (sa == nullptr) {
+        return false;
+    }
+    if (sa->sa_family == AF_INET) {
+        auto * in = reinterpret_cast<const struct sockaddr_in *>(sa);
+        return (ntohl(in->sin_addr.s_addr) & 0xff000000U) == 0x7f000000U;
+    }
+    if (sa->sa_family == AF_INET6) {
+        auto * in6 = reinterpret_cast<const struct sockaddr_in6 *>(sa);
+        if (IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr)) {
+            return true;
+        }
+        if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr)) {
+            const uint8_t * bytes = in6->sin6_addr.s6_addr;
+            return bytes[12] == 127;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 struct TcpRemoteStoreConfig : virtual LocalFSStoreConfig, virtual RemoteStoreConfig
 {
@@ -159,7 +188,15 @@ private:
 
         AutoCloseFD fd;
         int lastErrno = 0;
+        bool sawLoopback = false;
         for (auto * p = res; p != nullptr; p = p->ai_next) {
+            // Never connect to (or hand NIX_TCP_TOKEN to) a non-loopback host:
+            // the token is exported into sandboxed shells, so a crafted tcp://
+            // store URI must not be able to exfiltrate it to an attacker host.
+            if (!isLoopbackAddr(p->ai_addr)) {
+                continue;
+            }
+            sawLoopback = true;
             AutoCloseFD candidate{::socket(p->ai_family, p->ai_socktype, p->ai_protocol)};
             if (!candidate) {
                 lastErrno = errno;
@@ -173,6 +210,13 @@ private:
         }
 
         if (!fd) {
+            if (!sawLoopback) {
+                throw Error(
+                    "refusing to connect to non-loopback tcp:// nix store %s:%s (only 127.0.0.1, ::1, or localhost allowed)",
+                    host_,
+                    port_
+                );
+            }
             throw SysError(lastErrno, "connecting to nix daemon at %s:%s", host_, port_);
         }
 

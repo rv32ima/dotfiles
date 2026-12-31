@@ -37,7 +37,8 @@ in
 
     defaultMaximumIdentityLifetime = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
-      default = null;
+      # 8h cap by default so identities don't linger in the agent forever
+      default = 28800;
       example = 3600;
       description = ''
         Set a default value for the maximum lifetime in seconds of identities added to the agent.
@@ -110,7 +111,7 @@ in
         ProgramArguments = [
           (lib.getExe pkgs.bash)
           "-c"
-          ''sock="$(${lib.getExe pkgs.getconf} DARWIN_USER_TEMP_DIR)/${cfg.socket}"; ln -sfn "$sock" "${config.home.homeDirectory}/.ssh/agent.sock"; exec ${lib.getExe' cfg.package "ssh-agent"} -D -a "$sock"${
+          ''sock="$(${lib.getExe pkgs.getconf} DARWIN_USER_TEMP_DIR)/${cfg.socket}"; ln -sfn "$sock" "${config.home.homeDirectory}/.ssh/agent.sock"; rm -f "$sock"; exec ${lib.getExe' cfg.package "ssh-agent"} -D -a "$sock"${
             lib.optionalString (
               cfg.defaultMaximumIdentityLifetime != null
             ) " -t ${toString cfg.defaultMaximumIdentityLifetime}"
