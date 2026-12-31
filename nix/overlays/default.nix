@@ -38,7 +38,7 @@ let
     })
   );
   filteredPackages = prev.lib.filterAttrs (
-    n: _: if system != "aarch64-darwin" && builtins.elem n [ "luna-vm" "rex-inbox-app" ] then false else true
+    n: _: if system != "aarch64-darwin" && builtins.elem n [ "luna-vm" ] then false else true
   ) packagesDir;
 in
 {

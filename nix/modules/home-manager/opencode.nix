@@ -8,11 +8,10 @@ let
   lunaVmEnabled = config.rv32ima.lunaVm.enable or false;
   lunaVm = config.rv32ima.lunaVm.package or pkgs.rv32ima.luna-vm;
   icmEnabled = config.rv32ima.icm.enable or false;
-  rexInboxEnabled = config.rv32ima.rexInbox.enable or false;
 
   voiceHooks = pkgs.rv32ima.luna-voice-hooks;
+  guardrails = pkgs.rv32ima.luna-guardrails;
   icmBin = lib.getExe pkgs.rv32ima.icm;
-  rexInbox = pkgs.rv32ima.rex-inbox;
 
   icmOpencodeEntry = {
     type = "local";
@@ -63,15 +62,10 @@ in
 
     ".config/opencode/plugins/luna-voice.js".source =
       "${voiceHooks}/share/luna-voice-hooks/opencode-plugin.js";
-  };
 
-  home.activation.opencodeRexInboxSkill = lib.mkIf rexInboxEnabled (
-    lib.hm.dag.entryAfter [ "linkGeneration" ] ''
-      oc_skill="${config.home.homeDirectory}/.config/opencode/skills/rex-inbox/SKILL.md"
-      run mkdir -p "$(dirname "$oc_skill")"
-      run cp -f ${lib.escapeShellArg "${rexInbox}/share/rex-inbox/SKILL.md"} "$oc_skill"
-    ''
-  );
+    ".config/opencode/plugins/luna-guardrails.js".source =
+      "${guardrails}/share/luna-guardrails/opencode-plugin.js";
+  };
 
   # ~/.config/opencode/opencode.json is mutable runtime state, so merge th icm mcp entry on switch
   home.activation.opencodeIcmMcp = lib.mkIf icmEnabled (

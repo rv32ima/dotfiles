@@ -38,9 +38,7 @@ writers.writePython3Bin "luna-vm"
     DEFAULT_METRICS_HOST = "vm.tail09d5b.ts.net"
     MICROVM_RUN = "${runner}/bin/microvm-run"
 
-    # guest ends of th forwarded rex, rex-inbox, icm, nd metrics sockets (dirs made 0700 luna by tmpfiles in luna-sandbox.nix)
-    REX_GUEST_SOCK = "/run/luna-rex/server.sock"
-    REX_INBOX_GUEST_SOCK = "/run/luna-rex-inbox/hub.sock"
+    # guest ends of th forwarded icm nd metrics sockets (dirs made 0700 luna by tmpfiles in luna-sandbox.nix)
     ICM_GUEST_SOCK = "/run/luna-icm/server.sock"
     ICM_GUEST_PROXY = "/run/current-system/sw/bin/luna-icm-mcp"
     METRICS_GUEST_SOCK = "/run/luna-metrics/vm.sock"
@@ -57,7 +55,7 @@ writers.writePython3Bin "luna-vm"
     mount the active repo/directory at /workspace inside the VM.
 
     Commands:
-      up                         Boot the VM in the background (with rex + icm + metrics bridges)
+      up                         Boot the VM in the background (with icm + metrics bridges)
       down                       Stop a running background VM cleanly
       status                     Show running VM state, workspace, shares, and bridges
 
@@ -100,8 +98,6 @@ writers.writePython3Bin "luna-vm"
         "/nix/",
         "/run/luna-meta",
         "/run/luna-memory",
-        "/run/luna-rex",
-        "/run/luna-rex-inbox",
         "/run/luna-icm",
         "/run/luna-metrics",
         "/run/rosetta",
@@ -424,7 +420,7 @@ writers.writePython3Bin "luna-vm"
 
     SYNC_CMD = r"""
       [ -r /run/luna-meta/env ] && . /run/luna-meta/env
-      mkdir -p ~/.claude ~/.gemini ~/.gemini/config ~/.codex ~/.pi/agent/extensions ~/.config/opencode/plugins ~/.config/opencode/skills/rex-inbox
+      mkdir -p ~/.claude ~/.gemini ~/.gemini/config ~/.codex ~/.pi/agent/extensions ~/.config/opencode/plugins
       if [ -f /run/luna-meta/claude/CLAUDE.md ]; then
         cp -f /run/luna-meta/claude/CLAUDE.md ~/.claude/CLAUDE.md
       else
@@ -456,17 +452,6 @@ writers.writePython3Bin "luna-vm"
           printf '%s\n' "$existing" | jq --arg pkg "$pi_subagents" \
             '.packages = ((.packages // []) + [$pkg])' > "$pi_settings.tmp" &&
             mv -f "$pi_settings.tmp" "$pi_settings"
-        fi
-      fi
-      # rex's codex SessionStart hook: merged in (not overwritten) so other hooks in th file stay
-      want=/etc/luna-sandbox/codex-hooks.json
-      if [ -r "$want" ] && ! grep -qs "rex __internal session-start" ~/.codex/hooks.json; then
-        if [ -s ~/.codex/hooks.json ]; then
-          jq -s '.[0] | .hooks.SessionStart = ((.hooks.SessionStart // []) + $want[0].hooks.SessionStart)' \
-            --slurpfile want "$want" ~/.codex/hooks.json > ~/.codex/hooks.json.new &&
-            mv -f ~/.codex/hooks.json.new ~/.codex/hooks.json
-        else
-          cp -f "$want" ~/.codex/hooks.json
         fi
       fi
       if [ -d /run/luna-memory ] && ! grep -qs luna-memory ~/.codex/config.toml; then
@@ -567,26 +552,36 @@ writers.writePython3Bin "luna-vm"
             }
           })' > "$oc_json.tmp" && mv -f "$oc_json.tmp" "$oc_json"
       fi
+      # clean up stale rex-inbox runtime artifacts left over from older boots
+      rm -rf ~/.claude/skills/rex-inbox ~/.codex/skills/rex-inbox ~/.gemini/config/skills/rex-inbox ~/.config/opencode/skills/rex-inbox
+      for _hfile in ~/.codex/hooks.json ~/.claude/settings.json; do
+        [ -s "$_hfile" ] || continue
+        if jq '
+          if .hooks then
+            .hooks = (.hooks
+              | with_entries(.value = ((.value // []) | map(select(((.hooks // []) | any((.command // "") | test("rex-inbox|rex __internal"))) | not))))
+              | with_entries(select(.value | length > 0)))
+          else . end
+        ' "$_hfile" > "$_hfile.tmp" 2>/dev/null; then
+          mv -f "$_hfile.tmp" "$_hfile"
+        else
+          rm -f "$_hfile.tmp"
+        fi
+      done
       # install herdr integrations idempotently (after copying gemini-config nd codex hooks so nothing gets clobbered)
       if command -v herdr >/dev/null 2>&1; then
         for _agent in claude codex antigravity-cli pi opencode; do
           herdr integration install "$_agent" >/dev/null 2>&1 || true
         done
       fi
-      # install rex-inbox skill (claude, codex, agy, opencode) nd Stop hooks (claude, codex) idempotently
-      if command -v rex-inbox >/dev/null 2>&1; then
-        rex-inbox skill install >/dev/null 2>&1 || true
-        rex-inbox hooks install >/dev/null 2>&1 || true
-      fi
-      if [ -r /etc/luna-sandbox/rex-inbox-skill.md ]; then
-        mkdir -p ~/.gemini/config/skills/rex-inbox ~/.config/opencode/skills/rex-inbox
-        cp -f /etc/luna-sandbox/rex-inbox-skill.md ~/.gemini/config/skills/rex-inbox/SKILL.md
-        cp -f /etc/luna-sandbox/rex-inbox-skill.md ~/.config/opencode/skills/rex-inbox/SKILL.md
-      fi
-      # wire guest voice hooks 4 opencode, agy, nd claude code (replaces any copied macos store path, keeps herdr + rex-inbox intact)
+      # wire guest voice hooks 4 opencode, agy, nd claude code (replaces any copied macos store path, keeps herdr intact)
       if [ -r /etc/luna-sandbox/opencode-voice-plugin.js ]; then
         mkdir -p ~/.config/opencode/plugins
         cp -f /etc/luna-sandbox/opencode-voice-plugin.js ~/.config/opencode/plugins/luna-voice.js
+      fi
+      if [ -r /etc/luna-sandbox/opencode-guardrails-plugin.js ]; then
+        mkdir -p ~/.config/opencode/plugins
+        cp -f /etc/luna-sandbox/opencode-guardrails-plugin.js ~/.config/opencode/plugins/luna-guardrails.js
       fi
       voice_agy=""" + shlex.quote(VOICE_AGY_GUEST) + r"""
       if [ -x "$voice_agy" ]; then
@@ -729,19 +724,8 @@ writers.writePython3Bin "luna-vm"
         return None
 
 
-    def caller_rex_env_prefix():
-        # per-session Rex pane identity from th attaching Mac tab so multiple *-vm tabs
-        # in Rex dont all collide on whichever pane originally booted luna-sandbox
-        parts = []
-        for var in ("REX_BLOCK", "REX_SESSION"):
-            val = os.environ.get(var, "")
-            if val:
-                parts.append(f"export {var}={shlex.quote(val)}; ")
-        return "".join(parts)
-
-
     def build_agent_cmd(mode, guest_cwd, extra_shares, meta_dir, claude_args, include_sync=False):
-        prefix = (f"{SYNC_CMD}\n" if include_sync else ENV_PREFIX) + caller_rex_env_prefix()
+        prefix = f"{SYNC_CMD}\n" if include_sync else ENV_PREFIX
         if mode == "shell":
             return f"{prefix}cd {shlex.quote(guest_cwd)} && exec bash -l"
         if mode == "herdr":
@@ -780,11 +764,10 @@ writers.writePython3Bin "luna-vm"
         ssh_sock = os.path.join(runtime_dir, "ssh.sock")
         ssh_key = os.path.join(runtime_dir, "id_ed25519")
         ssh_opts = make_ssh_opts(ssh_sock, ssh_key)
-        rex_env = caller_rex_env_prefix()
         if extra_args:
-            remote_cmd = ENV_PREFIX + rex_env + "cd /workspace && " + " ".join(shlex.quote(a) for a in extra_args)
+            remote_cmd = ENV_PREFIX + "cd /workspace && " + " ".join(shlex.quote(a) for a in extra_args)
         else:
-            remote_cmd = rex_env + "cd /workspace && exec bash -l"
+            remote_cmd = "cd /workspace && exec bash -l"
         os.execvp(SSH, [SSH, "-t", *ssh_opts, "luna@localhost", remote_cmd])
 
 
@@ -956,22 +939,6 @@ writers.writePython3Bin "luna-vm"
             shutil.copyfile(f"{ssh_key}.pub", os.path.join(meta_dir, "authorized_keys"))
             os.chmod(os.path.join(meta_dir, "authorized_keys"), 0o644)
 
-            # ellie's rex server, so i can drive terminals on th mac. forwarded as a unix socket, not tcp:
-            # th guest end is a 0600 socket in a 0700 luna dir, so only luna (nd root) can reach it
-            rex_host_sock = os.environ.get(
-                "LUNA_VM_REX_SOCKET", os.path.expanduser("~/Library/Application Support/rex/server.sock")
-            ).strip()
-            rex_forward = bool(rex_host_sock) and os.path.exists(rex_host_sock)
-            if not rex_forward and rex_host_sock:
-                print(f"luna-vm: warning: no rex server socket at {rex_host_sock}, not forwarding rex", file=sys.stderr)
-
-            # ellie's mac rex-inbox hub socket so guest agents can message sibling Rex panes directly
-            rex_inbox_host_sock = os.environ.get(
-                "LUNA_VM_REX_INBOX_SOCKET",
-                os.path.expanduser("~/.local/state/rex-inbox/hub.sock"),
-            ).strip()
-            rex_inbox_forward = bool(rex_inbox_host_sock) and os.path.exists(rex_inbox_host_sock)
-
             # host-side icm stdio MCP bridge: each guest connection forks a real `icm serve` on th mac
             icm_bin = resolve_icm_bin()
             icm_forward = False
@@ -1025,10 +992,6 @@ writers.writePython3Bin "luna-vm"
                     metrics_proc = None
 
             bridge_forward_opts = []
-            if rex_forward:
-                bridge_forward_opts += ["-R", f"{REX_GUEST_SOCK}:{rex_host_sock}"]
-            if rex_inbox_forward:
-                bridge_forward_opts += ["-R", f"{REX_INBOX_GUEST_SOCK}:{rex_inbox_host_sock}"]
             if icm_forward:
                 bridge_forward_opts += ["-R", f"{ICM_GUEST_SOCK}:{icm_host_sock}"]
             if metrics_forward:
@@ -1059,28 +1022,6 @@ writers.writePython3Bin "luna-vm"
                                 f.write(f"export OP_SERVICE_ACCOUNT_TOKEN={shlex.quote(op_val)}\n")
                         except (FileNotFoundError, subprocess.CalledProcessError) as exc:
                             print(f"luna-vm: warning: could not read {op_ref} via op: {exc}", file=sys.stderr)
-                if rex_forward:
-                    # preserve per-session REX_* from attaching Mac tabs or a guest rex server
-                    f.write(
-                        'if [ -z "''${REX_SERVER:-}" ]; then export REX_SERVER='
-                        + shlex.quote(REX_GUEST_SOCK)
-                        + '; fi\n'
-                    )
-                    if os.environ.get("REX_BLOCK"):
-                        f.write(
-                            'if [ -z "''${REX_BLOCK:-}" ]; then export REX_BLOCK='
-                            + shlex.quote(os.environ["REX_BLOCK"])
-                            + '; fi\n'
-                        )
-                    if os.environ.get("REX_SESSION"):
-                        f.write(
-                            'if [ -z "''${REX_SESSION:-}" ]; then export REX_SESSION='
-                            + shlex.quote(os.environ["REX_SESSION"])
-                            + '; fi\n'
-                        )
-                if rex_inbox_forward:
-                    f.write(f"export REX_INBOX_SOCKET={shlex.quote(REX_INBOX_GUEST_SOCK)}\n")
-                    f.write("export REX_INBOX_VIA=local\n")
             os.chmod(env_path, 0o600)
 
             stage_meta(meta_dir, workdir, extra_shares)
@@ -1218,8 +1159,6 @@ writers.writePython3Bin "luna-vm"
                 "workdir": workdir,
                 "extra_shares": extra_shares,
                 "daemon": daemon,
-                "rex_forward": rex_forward,
-                "rex_inbox_forward": rex_inbox_forward,
                 "icm_forward": icm_forward,
                 "metrics_forward": metrics_forward,
             }
@@ -1337,10 +1276,6 @@ writers.writePython3Bin "luna-vm"
             print("luna-vm: not running")
             sys.exit(1)
         bridges = []
-        if state.get("rex_forward"):
-            bridges.append("rex")
-        if state.get("rex_inbox_forward"):
-            bridges.append("rex-inbox")
         if state.get("icm_forward"):
             bridges.append("icm")
         if state.get("metrics_forward"):
