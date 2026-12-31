@@ -42,6 +42,28 @@
     # microvm-store-disk.erofs + nixos-system-luna-sandbox set allowSubstitutes = false,
     # so override tht here so infohazard pulls th cached arm64 closure from cache.t4t.net
     nix.settings.always-allow-substitutes = true;
+    # System-wide t4t.net SSH host CA (ECDSA P-384, mirrors t4t-net/infra certificates/ssh-host-ca-p384.pub)
+    # so root / nix-daemon verifies cattle builders like nix-builder.tail09d5b.ts.net without pinning publicHostKey
+    programs.ssh.knownHosts."t4t.net-ssh-ca-p384" = {
+      certAuthority = true;
+      hostNames = [
+        "*.t4t.net"
+        "*.tail09d5b.ts.net"
+        "canary"
+        "cert-authority"
+        "experimental-skin"
+        "ghostholding"
+        "iris"
+        "monitoring"
+        "nix-builder"
+        "pawpatch"
+        "peer2peer"
+        "psychoboost"
+        "secrets"
+      ];
+      publicKey = "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBPCT44C97el9I8q3ZN/R2XZ6girjpj7cPYGmEOJHkUOxfxcJNVh59H06CoHbSPOKtOIj5sXiHukE8tenm7eeYbUeWJ0huWy9w34tJTAfVvGtSehrzvzNSDtDPPSgVWfi2A==";
+    };
+
     nix.buildMachines = [
       {
         hostName = "nix-builder.tail09d5b.ts.net";
