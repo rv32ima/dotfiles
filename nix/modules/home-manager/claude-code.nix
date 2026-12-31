@@ -8,11 +8,9 @@ let
   lunaVmEnabled = config.rv32ima.lunaVm.enable or false;
   lunaVm = config.rv32ima.lunaVm.package or pkgs.rv32ima.luna-vm;
   icmEnabled = config.rv32ima.icm.enable or false;
-  rexInboxEnabled = config.rv32ima.rexInbox.enable or false;
 
   voiceHooks = pkgs.rv32ima.luna-voice-hooks;
   icmBin = lib.getExe pkgs.rv32ima.icm;
-  rexInboxBin = lib.getExe pkgs.rv32ima.rex-inbox;
 
   icmClaudeEntry = {
     type = "stdio";
@@ -41,17 +39,6 @@ let
             command = "${voiceHooks}/bin/luna-voice-lint";
             # async: th lint lands w ellie's next prompt instead of making me resend a message she already has
             async = true;
-          }
-        ];
-      }
-    ]
-    ++ lib.optionals rexInboxEnabled [
-      {
-        hooks = [
-          {
-            type = "command";
-            command = "${rexInboxBin} hook stop";
-            timeout = 10;
           }
         ];
       }
@@ -101,7 +88,7 @@ in
   # settings.json is gitignored runtime state (claude code rewrites it 4 /model, /effort etc), so th hooks
   # get merged in on every switch instead of living in it. a `--settings` flag on th wrapper wud miss th
   # sessions claude code spawns itself, cuz those exec th raw binary
-  home.activation.claudeVoiceHooks = lib.hm.dag.entryBetween [ "rexInboxSetup" ] [ "linkGeneration" ] ''
+  home.activation.claudeVoiceHooks = lib.hm.dag.entryAfter [ "linkGeneration" ] ''
     settings="${config.home.homeDirectory}/.claude/settings.json"
     current=$(cat "$settings" 2>/dev/null || echo '{}')
     merged=$(${pkgs.jq}/bin/jq --argjson managed ${lib.escapeShellArg (builtins.toJSON managedHooks)} \

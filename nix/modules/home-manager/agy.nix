@@ -8,11 +8,9 @@ let
   lunaVmEnabled = config.rv32ima.lunaVm.enable or false;
   lunaVm = config.rv32ima.lunaVm.package or pkgs.rv32ima.luna-vm;
   icmEnabled = config.rv32ima.icm.enable or false;
-  rexInboxEnabled = config.rv32ima.rexInbox.enable or false;
 
   voiceHooks = pkgs.rv32ima.luna-voice-hooks;
   icmBin = lib.getExe pkgs.rv32ima.icm;
-  rexInbox = pkgs.rv32ima.rex-inbox;
 
   agyVoiceHook = {
     PreInvocation = [
@@ -65,14 +63,6 @@ in
       '. + { "luna-voice": $hook }' <<<"$current")
     run ${pkgs.bash}/bin/bash -c 'printf "%s\n" "$1" > "$2"' _ "$merged" "$agy_hooks"
   '';
-
-  home.activation.agyRexInboxSkill = lib.mkIf rexInboxEnabled (
-    lib.hm.dag.entryAfter [ "linkGeneration" ] ''
-      agy_skill="${config.home.homeDirectory}/.gemini/config/skills/rex-inbox/SKILL.md"
-      run mkdir -p "$(dirname "$agy_skill")"
-      run cp -f ${lib.escapeShellArg "${rexInbox}/share/rex-inbox/SKILL.md"} "$agy_skill"
-    ''
-  );
 
   # ~/.gemini/config/mcp_config.json is mutable runtime state, so merge th icm mcp entry on switch
   home.activation.agyIcmMcp = lib.mkIf icmEnabled (
