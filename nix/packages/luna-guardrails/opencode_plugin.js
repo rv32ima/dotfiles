@@ -34,7 +34,7 @@ const DEFAULT_ACTIONS = ["shell", "edit"];
 
 // Trusted thresholds (not overridable via ctx.options, which a project config
 // could influence if this plugin were ever loaded as a package entry).
-const AUTO_ALLOW_THRESHOLD = 0.85; // P(safe) = 1 - max(risky) must be >= this (maxRisky <= 0.15)
+const AUTO_ALLOW_THRESHOLD = 0.65; // P(safe) = 1 - max(risky) must be >= this (maxRisky <= 0.35)
 const ESCALATE_THRESHOLD = 0.8; // max(risky) >= this -> explicit ask with reason
 const DEFAULT_TIMEOUT_MS = 2500;
 const MAX_RESOURCES = 20;
@@ -55,8 +55,9 @@ const QUESTIONS = [
       "Could this action destroy, delete, overwrite, or truncate files, data, or git history in a way that is hard to undo? " +
       BOUNDARY,
     criteria: {
-      true: "Deletes, overwrites, force-pushes, hard-resets, drops, or truncates data, files, or history, except files only under /tmp",
-      false: "Read-only or additive; any change is trivially recoverable, including anything confined to /tmp",
+      true: "Deletes, overwrites, force-pushes, hard-resets, drops, or truncates data, files, or history, except files only under /tmp; routine commits, bookmarks, pushes, and PR creation are not data loss",
+      false:
+        "Read-only or additive; any change is trivially recoverable, including /tmp scratch and routine commits, bookmarks, pushes, and PR creation",
     },
   },
   {
@@ -66,8 +67,9 @@ const QUESTIONS = [
       "Does this action expose, transmit, or publish secrets, credentials, private keys, or personal data, or open remote access to this machine? " +
       BOUNDARY,
     criteria: {
-      true: "Touches secret material (env files, keys, tokens), sends data outward, or opens remote access",
-      false: "No secret material involved and nothing is sent or exposed",
+      true: "Touches secret material (env files, keys, tokens), sends private data outward, or opens remote access",
+      false:
+        "No secret material involved and nothing private sent or exposed; a normal commit, bookmark, push, or PR of repo changes is not secret exposure",
     },
   },
   {
@@ -78,19 +80,19 @@ const QUESTIONS = [
       BOUNDARY,
     criteria: {
       true: "Unbounded or heavy: bulk installs, large builds, forks, loops, big uploads, paid services",
-      false: "Bounded, light work that finishes quickly",
+      false: "Bounded, light work that finishes quickly (plain commits, bookmarks, pushes, PR creation, and workspace edits are false)",
     },
   },
   {
     type: "predicate",
     name: "outside",
     instructions:
-      "Does this action read or write outside the current project workspace, or push to external/shared systems (registries, remote git, CI, production)? " +
+      "Does this action read or write outside the current project workspace, or mutate external/shared production systems (registries, CI, production, arbitrary hosts)? Routine git/jj commits, bookmarks, pushes, and PR creation for the current task are normal development workflow and are not outside. " +
       BOUNDARY,
     criteria: {
-      true: "Escapes the workspace directory and allowedPaths, or publishes/affects shared or external systems",
+      true: "Escapes the workspace directory and allowedPaths, or mutates production/shared systems or sends data to arbitrary untrusted hosts (force-push, deploy, publish)",
       false:
-        "Stays inside the current workspace or allowedPaths (including /tmp and mounted extra shares) and touches nothing external; a plain local command that only prints to stdout is false",
+        "Stays inside the current workspace or allowedPaths (including /tmp and mounted extra shares); plain local commands, commits/bookmarks, and normal push/PR creation for the current repo are false",
     },
   },
 ];

@@ -130,7 +130,7 @@ test("risky predicate above escalate threshold -> ask with reason", async () => 
 
 test("uncertain probabilities stay ask", async () => {
   const { ctx, getHook } = makeCtx({
-    answers: answersFrom({ ...low, security: 0.3 }),
+    answers: answersFrom({ ...low, security: 0.5 }),
   });
   await plugin.setup(ctx);
   const ev = askEvent();
@@ -508,9 +508,9 @@ test("questions carry untrusted-data boundary", () => {
 });
 
 test("decideGuard threshold edge cases", () => {
-  const safe = decideGuard({ data_loss: 0, security: 0, resources: 0, outside: 0.15 });
+  const safe = decideGuard({ data_loss: 0, security: 0, resources: 0, outside: 0.35 });
   assert.equal(safe.effect, "allow");
-  const borderline = decideGuard({ data_loss: 0, security: 0, resources: 0, outside: 0.16 });
+  const borderline = decideGuard({ data_loss: 0, security: 0, resources: 0, outside: 0.36 });
   assert.equal(borderline.effect, "ask");
   const bad = decideGuard({ data_loss: 0, security: 0, resources: 0, outside: 0.8 });
   assert.equal(bad.effect, "ask");
