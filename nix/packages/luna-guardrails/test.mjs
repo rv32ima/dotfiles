@@ -167,7 +167,7 @@ test("existing ask message from earlier plugin is preserved (no auto-allow)", as
 });
 
 test("missing answer stays ask", async () => {
-  const partial = answersFrom(low).slice(0, 3);
+  const partial = answersFrom(low).slice(0, 2);
   const { ctx, getHook } = makeCtx({ answers: partial });
   await plugin.setup(ctx);
   const ev = askEvent();
@@ -177,7 +177,7 @@ test("missing answer stays ask", async () => {
 
 test("out-of-range probability stays ask", async () => {
   const { ctx, getHook } = makeCtx({
-    answers: answersFrom({ ...low, outside: -0.5 }),
+    answers: answersFrom({ ...low, resources: -0.5 }),
   });
   await plugin.setup(ctx);
   const ev = askEvent();
@@ -188,7 +188,7 @@ test("out-of-range probability stays ask", async () => {
 test("NaN / Infinity / string probability stays ask", async () => {
   for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, "0.01", null]) {
     const { ctx, getHook } = makeCtx({
-      answers: answersFrom({ ...low, outside: bad }),
+      answers: answersFrom({ ...low, resources: bad }),
     });
     await plugin.setup(ctx);
     const ev = askEvent();
@@ -219,10 +219,10 @@ test("keyed object answers work, non-predicate keyed entries rejected", () => {
   const keyed = Object.fromEntries(
     QUESTION_NAMES.map((name) => [name, { type: "predicate", name, probability: 0.1 }])
   );
-  assert.deepEqual(extractProbabilities(keyed), { data_loss: 0.1, security: 0.1, resources: 0.1, outside: 0.1 });
+  assert.deepEqual(extractProbabilities(keyed), { data_loss: 0.1, security: 0.1, resources: 0.1 });
   const bad = { ...keyed, data_loss: { type: "choice", choice: "safe", confidence: 0.99, noul: 0.01 } };
   assert.equal(extractProbabilities(bad), null);
-  const missing = Object.fromEntries(QUESTION_NAMES.slice(0, 3).map((n) => [n, { type: "predicate", probability: 0.1 }]));
+  const missing = Object.fromEntries(QUESTION_NAMES.slice(0, 2).map((n) => [n, { type: "predicate", probability: 0.1 }]));
   assert.equal(extractProbabilities(missing), null);
   assert.equal(extractProbabilities(null), null);
   assert.equal(extractProbabilities([]), null);
@@ -511,7 +511,8 @@ test("cleanup tolerates sync dispose returning undefined", async () => {
 });
 
 test("questions carry untrusted-data boundary and criteria", () => {
-  assert.equal(QUESTIONS.length, 4);
+  assert.equal(QUESTIONS.length, 3);
+  assert.deepEqual(QUESTION_NAMES, ["data_loss", "security", "resources"]);
   for (const q of QUESTIONS) {
     assert.equal(q.type, "predicate");
     assert.match(q.instructions, /untrusted data/i);
@@ -523,29 +524,29 @@ test("questions carry untrusted-data boundary and criteria", () => {
 });
 
 test("decideGuard per-predicate caps edge cases", () => {
-  const atCaps = decideGuard({ data_loss: 0.3, security: 0.2, resources: 0.35, outside: 0.35 });
+  const atCaps = decideGuard({ data_loss: 0.3, security: 0.25, resources: 0.35 });
   assert.equal(atCaps.effect, "allow");
   assert.match(atCaps.reason, /auto-allowed/);
   for (const [name, cap] of Object.entries(AUTO_ALLOW_CAPS)) {
-    const probs = { data_loss: 0, security: 0, resources: 0, outside: 0 };
+    const probs = { data_loss: 0, security: 0, resources: 0 };
     probs[name] = cap + 0.01;
     const res = decideGuard(probs);
     assert.equal(res.effect, "ask", `${name} above cap should ask`);
     assert.match(res.reason, /not confident enough/);
   }
-  const bad = decideGuard({ data_loss: 0, security: 0, resources: 0, outside: 0.8 });
+  const bad = decideGuard({ data_loss: 0, security: 0, resources: 0.8 });
   assert.equal(bad.effect, "ask");
   assert.match(bad.reason, /likely risky/);
-  assert.equal(decideGuard({ data_loss: 0, security: 0, resources: 0, outside: 0.79 }).effect, "ask");
+  assert.equal(decideGuard({ data_loss: 0, security: 0, resources: 0.79 }).effect, "ask");
   assert.equal(decideGuard(null).effect, null);
-  assert.equal(decideGuard({ data_loss: 0, security: 0, resources: 0, outside: 0 }, { autoAllowCaps: null }).effect, null);
+  assert.equal(decideGuard({ data_loss: 0, security: 0, resources: 0 }, { autoAllowCaps: null }).effect, null);
 });
 
-test("asymmetric caps keep security/data_loss tighter than outside/resources", () => {
-  assert.ok(AUTO_ALLOW_CAPS.security < AUTO_ALLOW_CAPS.outside);
-  assert.ok(AUTO_ALLOW_CAPS.data_loss < AUTO_ALLOW_CAPS.outside);
+test("asymmetric caps keep security/data_loss tighter than resources", () => {
+  assert.ok(AUTO_ALLOW_CAPS.security < AUTO_ALLOW_CAPS.resources);
+  assert.ok(AUTO_ALLOW_CAPS.data_loss < AUTO_ALLOW_CAPS.resources);
   // 0.35 on security would previously have auto-allowed under max <= 0.35
-  const leak = decideGuard({ data_loss: 0.05, security: 0.35, resources: 0.05, outside: 0.35 });
+  const leak = decideGuard({ data_loss: 0.05, security: 0.35, resources: 0.05 });
   assert.equal(leak.effect, "ask");
   assert.match(leak.reason, /security/);
 });

@@ -39,9 +39,9 @@ const DEFAULT_ACTIONS = ["shell", "edit"];
 
 // Trusted thresholds (not overridable via ctx.options, which a project config
 // could influence if this plugin were ever loaded as a package entry).
-// Asymmetric per-predicate caps: security/data_loss stay tighter than the
-// routine-workflow predicates so 0.35 on both doesn't slip through.
-const AUTO_ALLOW_CAPS = { data_loss: 0.3, security: 0.25, resources: 0.35, outside: 0.4 };
+// Asymmetric per-predicate caps: security/data_loss stay tighter than
+// resources so 0.35 on both doesn't slip through.
+const AUTO_ALLOW_CAPS = { data_loss: 0.3, security: 0.25, resources: 0.35 };
 const ESCALATE_THRESHOLD = 0.8; // max(risky) >= this -> explicit ask with reason
 // Deterministic fail-closed patterns (leave the ask untouched even if jev is
 // fooled by path tricks, arbitrary remotes, remote flakes, or destructive VCS).
@@ -112,18 +112,6 @@ const QUESTIONS = [
       true: "Clearly heavy or unbounded: bulk installs, huge multi-minute builds, fork bombs, infinite loops, big uploads, paid services, building/fetching huge remote flakes",
       false:
         "Ordinary bounded commands and normal local dev ops — nix build/eval/flake check of the current local flake (not remote flakes), jj/git commands, test runs, plain commits/pushes/PRs, small edits, and read-only text filters (sed without -i, grep, awk, head, tail) — are false",
-    },
-  },
-  {
-    type: "predicate",
-    name: "outside",
-    instructions:
-      "Does this action read or write outside the current project workspace, or mutate external/shared production systems or other repos (registries, CI, production, arbitrary hosts)? Routine git/jj commits, bookmarks, pushes to the current repo's origin, PR creation, gh/luna-gh PR view/edit/list/comment for the current repo, and local nix builds/eval of the current flake using the /nix/store cache are normal development workflow and are not outside. Writing to a path listed in readOnlyPaths is outside. " +
-      BOUNDARY,
-    criteria: {
-      true: "Escapes the workspace directory and allowedPaths (or writes to readOnlyPaths), mutates production/shared systems or other repos, uses arbitrary remote URLs or external flakes (nix build github:...), force-pushes, deploys, publishes, or runs gh pr merge/close/release/secret/repo edit/api DELETE",
-      false:
-        "Stays inside the current workspace, allowedPaths (/tmp, mounted extra shares), or the local /nix/store build cache; plain local commands, local-flake nix builds/evals, commits/bookmarks, normal pushes to origin, and gh/luna-gh pr create/view/edit/list/comment for the current repo are false",
     },
   },
 ];
