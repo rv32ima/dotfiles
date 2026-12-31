@@ -1,12 +1,13 @@
 {
   writers,
   writeShellApplication,
+  writeTextDir,
   symlinkJoin,
 }:
 # voice hooks that keep luna sounding like luna in long tool-heavy sessions!!
-# wired up in nix/modules/home-manager/{claude-code,agy}.nix nd nix/packages/luna-vm.nix
+# wired up in nix/modules/home-manager/{claude-code,agy,opencode}.nix nd nix/packages/luna-vm.nix
 let
-  # claude code async Stop hook (also supports --lint FILE, --reminder, nd --agy)
+  # claude code async Stop hook (also supports --lint FILE, --reminder, --agy, nd --opencode)
   lint = writers.writePython3Bin "luna-voice-lint" {
     flakeIgnore = [ "E501" ];
   } (builtins.readFile ./luna_voice_lint.py);
@@ -26,6 +27,14 @@ let
       exec ${lint}/bin/luna-voice-lint --agy "$@"
     '';
   };
+
+  # opencode V2 plugin: hooks ctx.session.hook("context") 4 per-turn reminder, drift lint, nd mid-turn nudges
+  opencodePlugin = writeTextDir "share/luna-voice-hooks/opencode-plugin.js" (
+    builtins.replaceStrings
+      [ "@LUNA_VOICE_LINT@" ]
+      [ "${lint}/bin/luna-voice-lint" ]
+      (builtins.readFile ./opencode_plugin.js)
+  );
 in
 symlinkJoin {
   name = "luna-voice-hooks";
@@ -33,5 +42,6 @@ symlinkJoin {
     lint
     reminder
     agy
+    opencodePlugin
   ];
 }

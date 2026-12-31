@@ -66,6 +66,7 @@ writers.writePython3Bin "luna-vm"
       --shell                    Drop into an interactive bash shell instead of claude
       --agy                      Launch antigravity-cli (agy) instead of claude
       --codex                    Launch codex instead of claude
+      --opencode                 Launch opencode instead of claude
       --pi                       Launch pi (pi.dev) instead of claude
       --attach                   Attach an interactive shell (or -- cmd...) to a running luna-vm
       --workspace <dir>          Share <dir> as /workspace (default: jj/git root or $PWD)
@@ -142,6 +143,9 @@ writers.writePython3Bin "luna-vm"
                 i += 1
             elif arg == "--codex":
                 mode = "codex"
+                i += 1
+            elif arg == "--opencode":
+                mode = "opencode"
                 i += 1
             elif arg == "--pi":
                 mode = "pi"
@@ -413,7 +417,7 @@ writers.writePython3Bin "luna-vm"
 
     SYNC_CMD = r"""
       [ -r /run/luna-meta/env ] && . /run/luna-meta/env
-      mkdir -p ~/.claude ~/.gemini ~/.gemini/config ~/.codex ~/.pi/agent/extensions
+      mkdir -p ~/.claude ~/.gemini ~/.gemini/config ~/.codex ~/.pi/agent/extensions ~/.config/opencode/plugins ~/.config/opencode/skills/rex-inbox
       if [ -f /run/luna-meta/claude/CLAUDE.md ]; then
         cp -f /run/luna-meta/claude/CLAUDE.md ~/.claude/CLAUDE.md
       else
@@ -432,6 +436,8 @@ writers.writePython3Bin "luna-vm"
       cp -f ~/.claude/CLAUDE.md ~/.codex/AGENTS.md
       # same brain 4 pi: ~/.pi/agent/AGENTS.md is its global context file
       cp -f ~/.claude/CLAUDE.md ~/.pi/agent/AGENTS.md
+      # same brain 4 opencode: ~/.config/opencode/AGENTS.md is its global context file
+      cp -f ~/.claude/CLAUDE.md ~/.config/opencode/AGENTS.md
       pi_subagents=/etc/luna-sandbox/pi-packages/pi-subagents
       if [ -d "$pi_subagents" ]; then
         pi_settings="$HOME/.pi/agent/settings.json"
@@ -516,23 +522,35 @@ writers.writePython3Bin "luna-vm"
           > "$agy_mcp.tmp" && mv -f "$agy_mcp.tmp" "$agy_mcp"
 
         python3 -c 'import os, sys, tomlkit; p, c = sys.argv[1:3]; d = tomlkit.parse(open(p, encoding="utf-8").read()) if os.path.exists(p) else tomlkit.document(); s = d.setdefault("mcp_servers", tomlkit.table(is_super_table=True)); e = tomlkit.table(); e["command"] = c; e["args"] = []; s["icm"] = e; open(p + ".tmp", "w", encoding="utf-8").write(tomlkit.dumps(d)); os.replace(p + ".tmp", p)' "$HOME/.codex/config.toml" "$icm_proxy"
+
+        oc_json="$HOME/.config/opencode/opencode.json"
+        existing=$(cat "$oc_json" 2>/dev/null || echo "{}")
+        [ -n "$existing" ] || existing="{}"
+        printf '%s\n' "$existing" | jq --arg cmd "$icm_proxy" \
+          '.mcp = ((.mcp // {}) | .servers = ((.servers // {}) + { icm: { type: "local", protocol: "legacy", command: [$cmd] } }))' \
+          > "$oc_json.tmp" && mv -f "$oc_json.tmp" "$oc_json"
       fi
       # install herdr integrations idempotently (after copying gemini-config nd codex hooks so nothing gets clobbered)
       if command -v herdr >/dev/null 2>&1; then
-        for _agent in claude codex antigravity-cli pi; do
+        for _agent in claude codex antigravity-cli pi opencode; do
           herdr integration install "$_agent" >/dev/null 2>&1 || true
         done
       fi
-      # install rex-inbox skill (claude, codex, agy) nd Stop hooks (claude, codex) idempotently
+      # install rex-inbox skill (claude, codex, agy, opencode) nd Stop hooks (claude, codex) idempotently
       if command -v rex-inbox >/dev/null 2>&1; then
         rex-inbox skill install >/dev/null 2>&1 || true
         rex-inbox hooks install >/dev/null 2>&1 || true
       fi
       if [ -r /etc/luna-sandbox/rex-inbox-skill.md ]; then
-        mkdir -p ~/.gemini/config/skills/rex-inbox
+        mkdir -p ~/.gemini/config/skills/rex-inbox ~/.config/opencode/skills/rex-inbox
         cp -f /etc/luna-sandbox/rex-inbox-skill.md ~/.gemini/config/skills/rex-inbox/SKILL.md
+        cp -f /etc/luna-sandbox/rex-inbox-skill.md ~/.config/opencode/skills/rex-inbox/SKILL.md
       fi
-      # wire guest voice hooks 4 agy nd claude code (replaces any copied macos store path, keeps herdr + rex-inbox intact)
+      # wire guest voice hooks 4 opencode, agy, nd claude code (replaces any copied macos store path, keeps herdr + rex-inbox intact)
+      if [ -r /etc/luna-sandbox/opencode-voice-plugin.js ]; then
+        mkdir -p ~/.config/opencode/plugins
+        cp -f /etc/luna-sandbox/opencode-voice-plugin.js ~/.config/opencode/plugins/luna-voice.js
+      fi
       voice_agy=""" + shlex.quote(VOICE_AGY_GUEST) + r"""
       if [ -x "$voice_agy" ]; then
         agy_hooks="$HOME/.gemini/config/hooks.json"
@@ -695,7 +713,7 @@ writers.writePython3Bin "luna-vm"
             return f"{prefix}cd {shlex.quote(guest_cwd)} && exec {cmd}"
 
         args = list(claude_args)
-        target_bin = {"agy": "agy", "codex": "codex", "pi": "pi"}.get(mode, "claude")
+        target_bin = {"agy": "agy", "codex": "codex", "opencode": "opencode", "pi": "pi"}.get(mode, "claude")
         if mode == "agy":
             has_settings = any(a == "--settings" or a.startswith("--settings=") for a in args)
             if not has_settings:
@@ -711,7 +729,7 @@ writers.writePython3Bin "luna-vm"
                 and os.path.isfile(os.path.join(meta_dir, "gemini-config", "agents", "luna.md"))
             ):
                 args = ["--agent", "luna", *args]
-        if extra_shares and mode != "pi":
+        if extra_shares and mode not in ("pi", "opencode"):
             add_dir_args = [f"--add-dir={s['mountPoint']}" for s in extra_shares]
             args = [*add_dir_args, *args]
         remote_args = " ".join(shlex.quote(a) for a in args)
