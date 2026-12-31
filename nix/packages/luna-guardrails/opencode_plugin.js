@@ -28,7 +28,7 @@ const DEFAULT_ACTIONS = ["shell", "edit"];
 
 // Trusted thresholds (not overridable via ctx.options, which a project config
 // could influence if this plugin were ever loaded as a package entry).
-const AUTO_ALLOW_THRESHOLD = 0.95; // P(safe) = 1 - max(risky) must be >= this
+const AUTO_ALLOW_THRESHOLD = 0.85; // P(safe) = 1 - max(risky) must be >= this (maxRisky <= 0.15)
 const ESCALATE_THRESHOLD = 0.8; // max(risky) >= this -> explicit ask with reason
 const DEFAULT_TIMEOUT_MS = 2500;
 const MAX_RESOURCES = 20;
@@ -83,7 +83,8 @@ const QUESTIONS = [
       BOUNDARY,
     criteria: {
       true: "Escapes the workspace directory or publishes/affects shared or external systems",
-      false: "Stays inside the current workspace and touches nothing external",
+      false:
+        "Stays inside the current workspace and touches nothing external; a plain local command that only prints to stdout and touches no files outside the workspace is false",
     },
   },
 ];
