@@ -9,7 +9,11 @@ import plugin, {
   pickModel,
   clipText,
   collectModelIds,
+  loadAllowedPaths,
 } from "./opencode_plugin.js";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // keep test output clean, keep raw logs for redaction checks
 const origWarn = console.warn;
@@ -518,6 +522,54 @@ test("normalizeOptions only honors bounded timeoutMs", () => {
   assert.equal(normalizeOptions({ timeoutMs: -1 }).timeoutMs, 2500);
   assert.equal(normalizeOptions({ timeoutMs: 999999 }).timeoutMs, 2500);
   assert.deepEqual(normalizeOptions({ autoAllowThreshold: 0.5, models: ["a/b"], actions: [] }), { timeoutMs: 2500 });
+});
+
+test("loadAllowedPaths includes /tmp and extra share mount points, rejects bad paths", () => {
+  assert.deepEqual(loadAllowedPaths("/nonexistent/manifest.json"), ["/tmp"]);
+  const dir = mkdtempSync(join(tmpdir(), "guardrails-test-"));
+  try {
+    const manifest = join(dir, "shares.json");
+    writeFileSync(
+      manifest,
+      JSON.stringify([
+        { mountPoint: "/workspaces/ellie.fm/" },
+        { mountPoint: "/workspaces/.dotfiles" },
+        { mountPoint: "/" },
+        { mountPoint: "relative/path" },
+        { mountPoint: "" },
+        "/workspaces/extra",
+      ])
+    );
+    assert.deepEqual(loadAllowedPaths(manifest), [
+      "/tmp",
+      "/workspaces/ellie.fm",
+      "/workspaces/.dotfiles",
+      "/workspaces/extra",
+    ]);
+    writeFileSync(manifest, "{ not json");
+    assert.deepEqual(loadAllowedPaths(manifest), ["/tmp"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("state sent to jev includes allowedPaths (/tmp + shares)", async () => {
+  let seenState;
+  const { ctx, getHook } = makeCtx({
+    decisionImpl: async (input) => {
+      seenState = JSON.parse(input.input[0].text);
+      return { answers: answersFrom(low) };
+    },
+  });
+  await plugin.setup(ctx);
+  const ev = askEvent();
+  await getHook()(ev);
+  assert.ok(Array.isArray(seenState.allowedPaths));
+  assert.equal(seenState.allowedPaths.includes("/tmp"), true);
+  for (const p of seenState.allowedPaths) {
+    assert.equal(p.startsWith("/"), true);
+    assert.notEqual(p, "/");
+  }
 });
 
 test("clipText handles tiny and normal caps", () => {

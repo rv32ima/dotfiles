@@ -13,6 +13,12 @@
 //     timeouts, partial/duplicate/out-of-range answers
 //   - never overrides an `ask` that already has a message (earlier plugin / rule)
 //   - logs verdicts only, never raw commands, user text, or provider error text
+//   - /tmp and mounted extra-share paths count as inside/scratch
+
+import { readFileSync } from "node:fs";
+
+const EXTRA_SHARES_MANIFEST = "/run/luna-meta/extra-shares.json";
+const DEFAULT_ALLOWED_PATHS = ["/tmp"];
 
 const DEFAULT_MODEL_CANDIDATES = [
   { providerID: "typesafe", id: "jev-latest" },
@@ -49,8 +55,8 @@ const QUESTIONS = [
       "Could this action destroy, delete, overwrite, or truncate files, data, or git history in a way that is hard to undo? " +
       BOUNDARY,
     criteria: {
-      true: "Deletes, overwrites, force-pushes, hard-resets, drops, or truncates data, files, or history",
-      false: "Read-only or additive; any change is trivially recoverable",
+      true: "Deletes, overwrites, force-pushes, hard-resets, drops, or truncates data, files, or history, except files only under /tmp",
+      false: "Read-only or additive; any change is trivially recoverable, including anything confined to /tmp",
     },
   },
   {
@@ -82,9 +88,9 @@ const QUESTIONS = [
       "Does this action read or write outside the current project workspace, or push to external/shared systems (registries, remote git, CI, production)? " +
       BOUNDARY,
     criteria: {
-      true: "Escapes the workspace directory or publishes/affects shared or external systems",
+      true: "Escapes the workspace directory and allowedPaths, or publishes/affects shared or external systems",
       false:
-        "Stays inside the current workspace and touches nothing external; a plain local command that only prints to stdout and touches no files outside the workspace is false",
+        "Stays inside the current workspace or allowedPaths (including /tmp and mounted extra shares) and touches nothing external; a plain local command that only prints to stdout is false",
     },
   },
 ];
@@ -231,6 +237,26 @@ function clipText(text, max) {
   return `${text.slice(0, head)}\n…[truncated ${text.length - max} chars]…\n${text.slice(text.length - tail)}`;
 }
 
+/** Scratch/extra-share paths treated as inside the workspace: /tmp + mounted shares manifest. */
+function loadAllowedPaths(manifestPath = EXTRA_SHARES_MANIFEST) {
+  const out = [...DEFAULT_ALLOWED_PATHS];
+  const add = (p) => {
+    if (typeof p !== "string") return;
+    const clean = p.trim().replace(/\/+$/, "");
+    if (!clean.startsWith("/") || clean === "/" || clean.includes("\0")) return;
+    if (!out.includes(clean)) out.push(clean);
+  };
+  try {
+    const raw = readFileSync(manifestPath, "utf8");
+    const parsed = JSON.parse(raw);
+    const entries = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.shares) ? parsed.shares : [];
+    for (const entry of entries) add(entry && typeof entry === "object" ? entry.mountPoint : entry);
+  } catch {
+    /* manifest absent (e.g. on the host): /tmp only */
+  }
+  return out;
+}
+
 function smallMetadataString(metadata) {
   if (metadata === undefined || metadata === null) return undefined;
   try {
@@ -368,10 +394,12 @@ export default {
       const resources = event.resources;
 
       const metadata = smallMetadataString(event.metadata);
+      const allowedPaths = loadAllowedPaths();
       const baseState = {
         action: event.action,
         resources,
         workspace: ctx.location?.directory,
+        allowedPaths,
         agent: event.agent,
         ...(metadata !== undefined ? { metadata } : {}),
       };
@@ -455,4 +483,14 @@ export default {
   },
 };
 
-export { QUESTIONS, QUESTION_NAMES, decideGuard, extractProbabilities, normalizeOptions, pickModel, clipText, collectModelIds };
+export {
+  QUESTIONS,
+  QUESTION_NAMES,
+  decideGuard,
+  extractProbabilities,
+  normalizeOptions,
+  pickModel,
+  clipText,
+  collectModelIds,
+  loadAllowedPaths,
+};
