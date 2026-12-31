@@ -14,6 +14,8 @@ import plugin, {
   parseJjWorkspaceList,
   loadJjWorkspaceRoots,
   sanitizeAllowedPath,
+  pathAllowedForWrite,
+  isSensitiveEditPath,
   hasUnsafePattern,
   AUTO_ALLOW_CAPS,
 } from "./opencode_plugin.js";
@@ -722,6 +724,69 @@ test("state sent to jev includes allowedPaths (/tmp + shares) and readOnlyPaths 
   }
   // readOnlyPaths is only present when the manifest has read-only shares
   assert.ok(seenState.readOnlyPaths === undefined || Array.isArray(seenState.readOnlyPaths));
+});
+
+test("pathAllowedForWrite handles absolute/relative/traversal/readOnly", () => {
+  const opts = {
+    workspace: "/workspaces/.dotfiles",
+    allowedPaths: ["/tmp", "/home/luna/workspaces/guardrails"],
+    readOnlyPaths: ["/workspaces/ro"],
+  };
+  assert.equal(pathAllowedForWrite("nix/packages/luna-guardrails/test.mjs", opts), true);
+  assert.equal(pathAllowedForWrite("/workspaces/.dotfiles/a.txt", opts), true);
+  assert.equal(pathAllowedForWrite("/home/luna/workspaces/guardrails/x.js", opts), true);
+  assert.equal(pathAllowedForWrite("/etc/passwd", opts), false);
+  assert.equal(pathAllowedForWrite("../other/file.js", opts), false);
+  assert.equal(pathAllowedForWrite("/workspaces/.dotfiles/../.ssh/id_rsa", opts), false);
+  assert.equal(pathAllowedForWrite("/workspaces/ro/file.txt", opts), false);
+  assert.equal(pathAllowedForWrite("/workspaces/ro/../.dotfiles/x", opts), true);
+  assert.equal(pathAllowedForWrite("", opts), false);
+  assert.equal(pathAllowedForWrite("/bad\0x", opts), false);
+});
+
+test("isSensitiveEditPath flags env/keys/secrets/git config", () => {
+  for (const p of [".env", "/workspaces/.dotfiles/.env", "config/.env.local", "id_rsa", "foo.pem", "certs/server.key", ".git/config", "secrets.yaml", "credentials.json"]) {
+    assert.equal(isSensitiveEditPath(p), true, p);
+  }
+  for (const p of ["src/main.js", "nix/packages/luna-guardrails/opencode_plugin.js", "README.md", "tests/env.test.js"]) {
+    assert.equal(isSensitiveEditPath(p), false, p);
+  }
+});
+
+test("routine workspace edits auto-allow deterministically without a decision call", async () => {
+  let calls = 0;
+  const { ctx, getHook } = makeCtx({
+    decisionImpl: async () => {
+      calls++;
+      return { answers: answersFrom(low) };
+    },
+  });
+  await plugin.setup(ctx);
+  for (const res of [["/workspace/src/foo.js"], ["nix/packages/luna-guardrails/test.mjs"]]) {
+    const ev = askEvent({ action: "edit", resources: res });
+    await getHook()(ev);
+    assert.equal(ev.effect, "allow", res[0]);
+    assert.match(ev.message, /auto-allowed routine workspace edit/);
+  }
+  assert.equal(calls, 0);
+});
+
+test("edits outside workspace, sensitive files, and readOnly stay ask without decision", async () => {
+  let calls = 0;
+  const { ctx, getHook } = makeCtx({
+    decisionImpl: async () => {
+      calls++;
+      return { answers: answersFrom(low) };
+    },
+  });
+  await plugin.setup(ctx);
+  for (const res of ["/etc/passwd", "../outside.js", "/workspace/.env", "/workspace/id_rsa", "/workspace/secrets.yaml", "/workspace/.git/config"]) {
+    const ev = askEvent({ action: "edit", resources: [res] });
+    await getHook()(ev);
+    assert.equal(ev.effect, "ask", res);
+    assert.equal(ev.message, undefined, res);
+  }
+  assert.equal(calls, 0);
 });
 
 test("clipText handles tiny and normal caps", () => {

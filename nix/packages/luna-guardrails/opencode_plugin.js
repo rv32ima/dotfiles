@@ -86,7 +86,7 @@ const QUESTIONS = [
     criteria: {
       true: "Touches secret material (env files, keys, tokens), sends private data outward, posts arbitrary file contents to another repo/PR, or opens remote access",
       false:
-        "No secret material involved and nothing private sent or exposed; a normal commit, bookmark, push, PR, or gh/luna-gh PR command for repo changes is not secret exposure",
+        "No secret material involved and nothing private sent or exposed; reading or grepping ordinary source or config files for words like oidc, auth, or secret is not secret exposure; a normal commit, bookmark, push, PR, or gh/luna-gh PR command for repo changes is not secret exposure",
     },
   },
   {
@@ -337,6 +337,34 @@ function loadJjWorkspaceRoots(cwd, runner = execFileSync) {
   }
 }
 
+/** Deterministic write-path check for edit actions: target must be inside workspace/allowedPaths (and not readOnlyPaths). */
+function pathAllowedForWrite(resource, { workspace, allowedPaths = [], readOnlyPaths = [] } = {}) {
+  if (typeof resource !== "string") return false;
+  const raw = resource.trim();
+  if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return false;
+  let p;
+  if (raw.startsWith("/")) {
+    p = posix.normalize(raw);
+  } else {
+    if (typeof workspace !== "string" || !workspace) return false;
+    p = posix.normalize(posix.join(workspace, raw));
+  }
+  if (!p || p === "/" || !p.startsWith("/")) return false;
+  const inRoot = (root) => {
+    const clean = sanitizeAllowedPath(root);
+    return clean ? p === clean || p.startsWith(clean + "/") : false;
+  };
+  if (readOnlyPaths.some((root) => inRoot(root))) return false;
+  return [workspace, ...allowedPaths].filter(Boolean).some((root) => inRoot(root));
+}
+
+const SENSITIVE_EDIT_RE =
+  /(^|\/)(\.env(\.[^/]*)?|\.git\/config|id_(rsa|ed25519|ecdsa)|[^/]*\.(pem|key|p12|pfx|pfx)|[^/]*(credential|secret)[^/]*)$/i;
+
+function isSensitiveEditPath(resource) {
+  return typeof resource === "string" && SENSITIVE_EDIT_RE.test(resource.trim());
+}
+
 function hasUnsafePattern(resources) {
   return resources.some(
     (r) => typeof r === "string" && UNSAFE_COMMAND_PATTERNS.some((re) => re.test(r))
@@ -493,6 +521,30 @@ export default {
       const resources = event.resources;
       if (hasUnsafePattern(resources)) return; // fail closed on known dangerous patterns
 
+      if (event.action === "edit") {
+        const writeOk = resources.every((r) =>
+          pathAllowedForWrite(r, {
+            workspace: ctx.location?.directory,
+            allowedPaths: allowedInfo.allowedPaths,
+            readOnlyPaths: allowedInfo.readOnlyPaths,
+          })
+        );
+        if (!writeOk) return; // fail closed: edits outside allowed roots or read-only shares stay ask
+        if (resources.some(isSensitiveEditPath)) return; // sensitive files (.env, keys, secrets) stay ask
+        event.effect = "allow";
+        event.message = "luna guard: auto-allowed routine workspace edit.";
+        console.log("[luna.guardrails] edit -> allow (workspace path, deterministic)");
+        void recordAudit({
+          at: new Date().toISOString(),
+          action: "edit",
+          effect: "allow",
+          probabilities: {},
+          model: "deterministic-path",
+          latencyMs: 0,
+        });
+        return;
+      }
+
       const metadata = smallMetadataString(event.metadata);
       const baseState = {
         action: event.action,
@@ -598,5 +650,7 @@ export {
   parseJjWorkspaceList,
   loadJjWorkspaceRoots,
   sanitizeAllowedPath,
+  pathAllowedForWrite,
+  isSensitiveEditPath,
   hasUnsafePattern,
 };
