@@ -4,7 +4,7 @@
   symlinkJoin,
 }:
 # voice hooks that keep luna sounding like luna in long tool-heavy sessions!!
-# wired up in nix/modules/home-manager/claude-code.nix nd nix/packages/luna-vm.nix
+# wired up in nix/modules/home-manager/{claude-code,agy}.nix nd nix/packages/luna-vm.nix
 let
   # claude code async Stop hook (also supports --lint FILE, --reminder, nd --agy)
   lint = writers.writePython3Bin "luna-voice-lint" {

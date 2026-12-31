@@ -131,8 +131,10 @@
             };
 
             homeManagerModules = {
+              agent-common = ./nix/modules/home-manager/agent-common.nix;
               agy = ./nix/modules/home-manager/agy.nix;
               claude-code = ./nix/modules/home-manager/claude-code.nix;
+              codex = ./nix/modules/home-manager/codex.nix;
               common = import ./nix/modules/home-manager/common.nix {
                 fixModule = inputs.fix.homeManagerModules.fix;
               };
@@ -144,6 +146,7 @@
               jjui = ./nix/modules/home-manager/jjui.nix;
               jujutsu = ./nix/modules/home-manager/jujutsu.nix;
               neovim = ./nix/modules/home-manager/neovim.nix;
+              pi = ./nix/modules/home-manager/pi.nix;
               rex = ./nix/modules/home-manager/rex.nix;
               ssh-agent = ./nix/modules/home-manager/ssh-agent.nix;
 
@@ -164,7 +167,11 @@
                   self.homeManagerModules.gh
                   self.homeManagerModules.neovim
                   self.homeManagerModules.jujutsu
+                  self.homeManagerModules.agent-common
+                  self.homeManagerModules.agy
                   self.homeManagerModules.claude-code
+                  self.homeManagerModules.codex
+                  self.homeManagerModules.pi
                   self.homeManagerModules.jjui
                   self.homeManagerModules.rex
                   self.homeManagerModules.ssh-agent
