@@ -57,23 +57,27 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    sshAuthSock.initialization =
+    sshAuthSock =
       let
         socketPath =
           if pkgs.stdenv.isDarwin then
-            "$(${lib.getExe pkgs.getconf} DARWIN_USER_TEMP_DIR)/${cfg.socket}"
+            "${config.home.homeDirectory}/.ssh/agent.sock"
           else
             "$XDG_RUNTIME_DIR/${cfg.socket}";
       in
       {
-        bash = ''[ -n "''${AI_SANDBOX_ACTIVE-}" ] || export SSH_AUTH_SOCK="${socketPath}"'';
-        fish = ''set -q AI_SANDBOX_ACTIVE; or set -x SSH_AUTH_SOCK "${socketPath}"'';
-        nushell = "$env.SSH_AUTH_SOCK = ${
-          if pkgs.stdenv.isDarwin then
-            ''$"(${lib.getExe pkgs.getconf} DARWIN_USER_TEMP_DIR)/${cfg.socket}"''
-          else
-            ''$"($env.XDG_RUNTIME_DIR)/${cfg.socket}"''
-        }";
+        enable = true;
+        systemd.socketProviderUnit = "ssh-agent.service";
+        initialization = {
+          bash = ''[ -n "''${AI_SANDBOX_ACTIVE-}" ] || export SSH_AUTH_SOCK="${socketPath}"'';
+          fish = ''test -n "$AI_SANDBOX_ACTIVE"; or set -x SSH_AUTH_SOCK "${socketPath}"'';
+          nushell = ''if ($env.AI_SANDBOX_ACTIVE? | default "" | is-empty) { $env.SSH_AUTH_SOCK = ${
+            if pkgs.stdenv.isDarwin then
+              ''"${socketPath}"''
+            else
+              ''$"($env.XDG_RUNTIME_DIR)/${cfg.socket}"''
+          } }'';
+        };
       };
 
     systemd.user.services.ssh-agent = {
