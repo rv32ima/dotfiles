@@ -43,6 +43,9 @@ writers.writePython3Bin "luna-vm"
     DEFAULT_ICM = "${icm}/bin/icm"
     DEFAULT_OP_REF = "${defaultOpRef}"
     DEFAULT_METRICS_HOST = "vm.tail09d5b.ts.net"
+    DEFAULT_COMPUTE_HOST = "luna-compute.tail09d5b.ts.net"
+    DEFAULT_COMPUTE_PORT = 22
+    DEFAULT_COMPUTE_OP_REF = "op://Employee/luna-compute-ssh/private key"
     MICROVM_RUN = "${runner}/bin/microvm-run"
     PROXY_GUEST_PORT = 18080
     REMOTE_OPENCODE_PORT = 4096
@@ -61,10 +64,11 @@ writers.writePython3Bin "luna-vm"
         "cdn-lfs-us-1.hf.co": False,
     }
 
-    # guest ends of th forwarded icm nd metrics sockets (dirs made 0700 luna by tmpfiles in luna-sandbox.nix)
+    # guest ends of th forwarded icm, metrics, nd compute sockets (dirs made 0700 luna by tmpfiles in luna-sandbox.nix)
     ICM_GUEST_SOCK = "/run/luna-icm/server.sock"
     ICM_GUEST_PROXY = "/run/current-system/sw/bin/luna-icm-mcp"
     METRICS_GUEST_SOCK = "/run/luna-metrics/vm.sock"
+    COMPUTE_GUEST_SOCK = "/run/luna-compute/ssh.sock"
     VOICE_REMINDER_GUEST = "/run/current-system/sw/bin/luna-voice-reminder"
     VOICE_LINT_GUEST = "/run/current-system/sw/bin/luna-voice-lint"
     VOICE_AGY_GUEST = "/run/current-system/sw/bin/luna-voice-agy"
@@ -127,6 +131,7 @@ writers.writePython3Bin "luna-vm"
         "/run/luna-memory",
         "/run/luna-icm",
         "/run/luna-metrics",
+        "/run/luna-compute",
         "/run/rosetta",
         "/proc/",
         "/sys/",
@@ -427,6 +432,8 @@ writers.writePython3Bin "luna-vm"
             dst = os.path.join(meta_dir, "halogen-api-key")
             shutil.copyfile(halogen_key, dst)
             os.chmod(dst, 0o600)
+
+        stage_compute_key(meta_dir, xdg_cfg)
 
         trusted_workspaces = ["/workspace", *(s["mountPoint"] for s in extra_shares)]
         settings_json = os.path.join(home, ".gemini", "antigravity-cli", "settings.json")
@@ -1365,6 +1372,69 @@ writers.writePython3Bin "luna-vm"
         return host, 443
 
 
+    def resolve_compute_target():
+        flag = os.environ.get("LUNA_VM_COMPUTE", "1").strip().lower()
+        if flag in ("0", "false", "none", "no"):
+            return "", 0
+        raw = os.environ.get("LUNA_VM_COMPUTE_HOST", DEFAULT_COMPUTE_HOST).strip()
+        if not raw:
+            return "", 0
+        if ":" in raw:
+            host, port_s = raw.rsplit(":", 1)
+            try:
+                port = int(port_s)
+            except ValueError:
+                print(f"luna-vm: warning: invalid LUNA_VM_COMPUTE_HOST port in {raw!r}", file=sys.stderr)
+                return "", 0
+        else:
+            host, port = raw, DEFAULT_COMPUTE_PORT
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", host) or not (1 <= port <= 65535):
+            print(f"luna-vm: warning: refusing unsafe LUNA_VM_COMPUTE_HOST {raw!r}", file=sys.stderr)
+            return "", 0
+        return host, port
+
+
+    def stage_compute_key(meta_dir, xdg_cfg):
+        flag = os.environ.get("LUNA_VM_COMPUTE", "1").strip().lower()
+        if flag in ("0", "false", "none", "no"):
+            return
+        dst = os.path.join(meta_dir, "compute-ssh-key")
+        key_file = os.environ.get("LUNA_VM_COMPUTE_KEY_FILE", "").strip()
+        if key_file:
+            key_file = os.path.expanduser(key_file)
+            if os.path.isfile(key_file):
+                shutil.copyfile(key_file, dst)
+                os.chmod(dst, 0o600)
+                return
+            print(f"luna-vm: warning: LUNA_VM_COMPUTE_KEY_FILE not found: {key_file}", file=sys.stderr)
+            return
+        default_key = os.path.join(xdg_cfg, "luna-compute", "id_ed25519")
+        if os.path.isfile(default_key):
+            shutil.copyfile(default_key, dst)
+            os.chmod(dst, 0o600)
+            return
+        explicit_ref = "LUNA_VM_COMPUTE_OP_REF" in os.environ
+        op_ref = os.environ.get("LUNA_VM_COMPUTE_OP_REF", DEFAULT_COMPUTE_OP_REF).strip()
+        if not op_ref or op_ref.lower() in ("none", "0", "false"):
+            return
+        try:
+            key_val = subprocess.check_output(
+                ["op", "read", op_ref], text=True, stderr=subprocess.PIPE
+            )
+            if key_val.strip():
+                if not key_val.endswith("\n"):
+                    key_val += "\n"
+                fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd, key_val.encode("utf-8"))
+                finally:
+                    os.close(fd)
+                os.chmod(dst, 0o600)
+        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+            if explicit_ref:
+                print(f"luna-vm: warning: could not read {op_ref} via op: {exc}", file=sys.stderr)
+
+
     def terminate_proc(proc, timeout=5):
         if proc is None or proc.poll() is not None:
             return
@@ -1425,6 +1495,7 @@ writers.writePython3Bin "luna-vm"
         ssh_key = os.path.join(runtime_dir, "id_ed25519")
         icm_host_sock = os.path.join(runtime_dir, "icm.sock")
         metrics_host_sock = os.path.join(runtime_dir, "vm.sock")
+        compute_host_sock = os.path.join(runtime_dir, "compute.sock")
         os.makedirs(meta_dir, exist_ok=True)
         with open(runtime_marker, "w", encoding="utf-8") as f:
             f.write(runtime_dir)
@@ -1432,6 +1503,7 @@ writers.writePython3Bin "luna-vm"
         vm_proc = None
         icm_proc = None
         metrics_proc = None
+        compute_proc = None
         proxy_proc = None
         bridge_proc = None
         proxy_port = 0
@@ -1446,6 +1518,7 @@ writers.writePython3Bin "luna-vm"
                 return
             shutting_down = True
             terminate_proc(bridge_proc, timeout=3)
+            terminate_proc(compute_proc, timeout=3)
             terminate_proc(metrics_proc, timeout=3)
             terminate_proc(icm_proc, timeout=3)
             terminate_proc(proxy_proc, timeout=3)
@@ -1505,6 +1578,7 @@ writers.writePython3Bin "luna-vm"
             icm_bin = ""
             icm_forward = False
             metrics_forward = False
+            compute_forward = False
             proxy_log_path = os.path.join(runtime_dir, "egress-proxy.log")
             bridge_forward_opts = []
             if not is_remote:
@@ -1557,6 +1631,33 @@ writers.writePython3Bin "luna-vm"
                         print("luna-vm: warning: host metrics socat bridge failed to start", file=sys.stderr)
                         terminate_proc(metrics_proc, timeout=2)
                         metrics_proc = None
+
+                # host-side socat TCP bridge 2 isolated tailnet luna-compute microVM (SSH)
+                compute_host, compute_port = resolve_compute_target()
+                if compute_host:
+                    compute_log = open(os.path.join(runtime_dir, "compute-bridge.log"), "wb")
+                    compute_proc = subprocess.Popen(
+                        [
+                            SOCAT,
+                            f"UNIX-LISTEN:{compute_host_sock},mode=0600,fork,max-children=16",
+                            f"TCP:{compute_host}:{compute_port}",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=compute_log,
+                        stderr=subprocess.STDOUT,
+                    )
+                    compute_log.close()
+                    for _ in range(40):
+                        if os.path.exists(compute_host_sock):
+                            compute_forward = True
+                            break
+                        if compute_proc.poll() is not None:
+                            break
+                        time.sleep(0.05)
+                    if not compute_forward:
+                        print("luna-vm: warning: host compute socat bridge failed to start", file=sys.stderr)
+                        terminate_proc(compute_proc, timeout=2)
+                        compute_proc = None
             else:
                 password, opencode_password_file = get_remote_opencode_password(state_dir)
                 stage_remote_meta(meta_dir, workdir, password)
@@ -1606,6 +1707,8 @@ writers.writePython3Bin "luna-vm"
                 bridge_forward_opts += ["-R", f"{ICM_GUEST_SOCK}:{icm_host_sock}"]
             if metrics_forward:
                 bridge_forward_opts += ["-R", f"{METRICS_GUEST_SOCK}:{metrics_host_sock}"]
+            if compute_forward:
+                bridge_forward_opts += ["-R", f"{COMPUTE_GUEST_SOCK}:{compute_host_sock}"]
 
             if not is_remote:
                 env_path = os.path.join(meta_dir, "env")
@@ -1944,6 +2047,7 @@ writers.writePython3Bin "luna-vm"
                 "profile": profile,
                 "icm_forward": icm_forward,
                 "metrics_forward": metrics_forward,
+                "compute_forward": compute_forward,
                 "proxy_port": proxy_port,
                 "proxy_log": proxy_log_path if is_remote else "",
                 "opencode_host_port": opencode_host_port,
@@ -2081,6 +2185,8 @@ writers.writePython3Bin "luna-vm"
             bridges.append("icm")
         if state.get("metrics_forward"):
             bridges.append("metrics")
+        if state.get("compute_forward"):
+            bridges.append("compute")
         mode_str = "daemon" if state.get("daemon") else "foreground"
         print(f"luna-vm: running ({mode_str}, profile {prof}, pid {state['pid']})")
         if prof == "remote":
