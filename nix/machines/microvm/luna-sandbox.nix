@@ -118,14 +118,16 @@
 
     systemd.tmpfiles.rules = [
       "d /persist/home/luna 0755 luna users -"
+      "d /persist/home/luna/.ssh 0700 luna users -"
       "d /persist/home/luna/.config 0755 luna users -"
       "d /persist/home/luna/.config/jj 0755 luna users -"
       "d /persist/home/luna/.config/jj/conf.d 0755 luna users -"
       "L+ /persist/home/luna/.config/jj/conf.d/10-luna-vm.toml - - - - /run/luna-meta/jj-config.toml"
       "d /persist/nix-rw-store 0755 root root -"
-      # guest ends of th forwarded icm nd read-only metrics sockets. 0700 luna so nothing else in th vm can dial em
+      # guest ends of th forwarded icm, metrics, nd compute sockets. 0700 luna so nothing else in th vm can dial em
       "d /run/luna-icm 0700 luna users -"
       "d /run/luna-metrics 0700 luna users -"
+      "d /run/luna-compute 0700 luna users -"
       "L+ /bin/bash - - - - ${pkgs.bashInteractive}/bin/bash"
     ];
 
@@ -182,6 +184,20 @@
         include.path = "/run/luna-meta/gitconfig";
       };
     };
+
+    programs.ssh.extraConfig = ''
+      Host luna-compute
+        HostName luna-compute.tail09d5b.ts.net
+        User luna
+        IdentityFile /run/luna-meta/compute-ssh-key
+        IdentitiesOnly yes
+        IdentityAgent none
+        StrictHostKeyChecking accept-new
+        UserKnownHostsFile ~/.ssh/known_hosts_luna_compute
+        ServerAliveInterval 30
+        ServerAliveCountMax 3
+        ProxyCommand ${pkgs.socat}/bin/socat STDIO UNIX-CONNECT:/run/luna-compute/ssh.sock
+    '';
 
     services.openssh = {
       enable = true;
@@ -362,7 +378,7 @@
 
       memories!! at th start of every session, check `/home/luna/.claude/projects/-workspace/memory/MEMORY.md` (a live read-write VirtioFS mount of th host's project memory dir via `/run/luna-memory`) for project memories — especially `commit-attribution-luna-only.md` and `luna-github-app.md`!!
 
-      networking is `vmnet` user-mode NAT so u have normal internet. rex isn't forwarded into here nd there's no rex-inbox hub socket either, so nothing in th terrarium can drive terminals on ellie's mac. icm!! luna-vm bridges ellie's mac `icm serve` in at `/run/luna-icm/server.sock`, nd `/run/current-system/sw/bin/luna-icm-mcp` proxies stdio MCP straight 2 it (wired into claude, agy, nd codex) so memories + onnx embeddings stay unified w her mac without touching sqlite over virtiofs. metrics!! luna-vm bridges read-only VictoriaMetrics (`https://vm.tail09d5b.ts.net`, gated by `vmauth`) in at `/run/luna-metrics/vm.sock`, so `vm-query 'up'` or `curl --unix-socket /run/luna-metrics/vm.sock http://vm.tail09d5b.ts.net/api/v1/label/__name__/values` queries live fleet metrics straight from in here. herdr!! `herdr` is installed in here w claude/codex/antigravity-cli/pi integrations so multiple puppies can share one daemonized terrarium (`luna-vm up` / `herdr-vm` / `herdr --remote luna-sandbox`). host SSH connects over `virtio-vsock` port 2222. there r zero host SSH keys in here; `/etc/gitconfig` rewrites GitHub SSH URLs 2 HTTPS nd gets creds from `gh` so `jj git fetch` works out of th box, nd `jj`/`git` author identity is staged from ellie's mac per shared repo into `/run/luna-meta/jj-config.toml` + `/run/luna-meta/gitconfig` :3 oh and Rosetta 2 is enabled so `x86_64-linux` binaries work via `binfmt_misc` too!! have fun zoomies!!
+      networking is `vmnet` user-mode NAT so u have normal internet. rex isn't forwarded into here nd there's no rex-inbox hub socket either, so nothing in th terrarium can drive terminals on ellie's mac. icm!! luna-vm bridges ellie's mac `icm serve` in at `/run/luna-icm/server.sock`, nd `/run/current-system/sw/bin/luna-icm-mcp` proxies stdio MCP straight 2 it (wired into claude, agy, nd codex) so memories + onnx embeddings stay unified w her mac without touching sqlite over virtiofs. metrics!! luna-vm bridges read-only VictoriaMetrics (`https://vm.tail09d5b.ts.net`, gated by `vmauth`) in at `/run/luna-metrics/vm.sock`, so `vm-query 'up'` or `curl --unix-socket /run/luna-metrics/vm.sock http://vm.tail09d5b.ts.net/api/v1/label/__name__/values` queries live fleet metrics straight from in here. compute!! luna-vm bridges an SSH socket to the sandboxed `luna-compute` cattle microVM on `peer2peer` (16 vCPU, 32 GiB RAM, 150 GiB `/workspace`) at `/run/luna-compute/ssh.sock` w its dedicated compute-only key at `/run/luna-meta/compute-ssh-key`, so `luna-compute status` / `luna-compute push <dir> [name]` / `luna-compute run -- <cmd>` / `luna-compute pull <name> <dir>` (or plain `ssh luna-compute` / `rsync`) offloads heavy builds nd compute jobs straight out of here. herdr!! `herdr` is installed in here w claude/codex/antigravity-cli/pi integrations so multiple puppies can share one daemonized terrarium (`luna-vm up` / `herdr-vm` / `herdr --remote luna-sandbox`). host SSH connects over `virtio-vsock` port 2222. there r zero host SSH keys in here; `/etc/gitconfig` rewrites GitHub SSH URLs 2 HTTPS nd gets creds from `gh` so `jj git fetch` works out of th box, nd `jj`/`git` author identity is staged from ellie's mac per shared repo into `/run/luna-meta/jj-config.toml` + `/run/luna-meta/gitconfig` :3 oh and Rosetta 2 is enabled so `x86_64-linux` binaries work via `binfmt_misc` too!! have fun zoomies!!
     '';
 
     environment.systemPackages = with pkgs; [
@@ -381,6 +397,7 @@
       # used by guest services nd scripts (tomlkit 4 updating ~/.codex/config.toml cleanly)
       (python3.withPackages (ps: [ ps.tomlkit ]))
       ripgrep
+      rsync
       rv32ima.icm
       rv32ima.herdr
       rv32ima.luna-gh
@@ -420,6 +437,174 @@
         expr="$1"
         shift
         exec ${curl}/bin/curl -fsSG --unix-socket "$sock" "$base/api/v1/query" --data-urlencode "query=$expr" "$@"
+      '')
+      # sandboxed compute offload helper over the host-forwarded luna-compute SSH socket
+      (writers.writePython3Bin "luna-compute" { flakeIgnore = [ "E501" ]; } ''
+        import os
+        import posixpath
+        import shlex
+        import stat
+        import subprocess
+        import sys
+
+        SOCK = "/run/luna-compute/ssh.sock"
+        KEY = "/run/luna-meta/compute-ssh-key"
+        SSH = "${openssh}/bin/ssh"
+        RSYNC = "${rsync}/bin/rsync"
+
+        USAGE = """\
+        Usage: luna-compute <command> [args...]
+
+        Offload heavy compute jobs to the isolated luna-compute microVM on peer2peer.
+
+        Commands:
+          status                              Check bridge/key and show remote CPU, RAM, and /workspace disk
+          shell                               Open an interactive shell in /workspace on luna-compute
+          run [--cwd <subdir>] [--] <cmd...>  Run a command inside /workspace[/<subdir>]
+          push [--delete] <local> [subdir]    Sync a local file/directory to /workspace/<subdir>
+          pull <subdir> <local>               Sync artifacts back from /workspace/<subdir>
+          -- <cmd...>                         Shorthand for `run -- <cmd...>`
+        """
+
+
+        def require_bridge():
+            try:
+                st = os.stat(SOCK)
+                if not stat.S_ISSOCK(st.st_mode):
+                    raise OSError("not a socket")
+            except OSError:
+                sys.exit(f"luna-compute: {SOCK} not available (host compute bridge not running)")
+            if not os.path.isfile(KEY):
+                sys.exit(
+                    f"luna-compute: {KEY} not staged (create ~/.config/luna-compute/id_ed25519 or "
+                    "op://Employee/luna-compute-ssh/private key on host)"
+                )
+
+
+        def safe_subdir(subdir):
+            cleaned = subdir.strip().lstrip("/")
+            if not cleaned:
+                return ""
+            norm = posixpath.normpath(cleaned)
+            if norm in (".", "..") or norm.startswith("../") or "/../" in norm:
+                sys.exit(f"luna-compute: refusing path outside /workspace: {subdir!r}")
+            return norm
+
+
+        def remote_workspace_path(subdir):
+            norm = safe_subdir(subdir)
+            return "/workspace" if not norm else f"/workspace/{norm}"
+
+
+        def exec_ssh(remote_cmd=None, tty=False):
+            args = [SSH]
+            if tty:
+                args.append("-t")
+            args.append("luna-compute")
+            if remote_cmd is not None:
+                args.append(remote_cmd)
+            os.execv(SSH, args)
+
+
+        def main():
+            argv = sys.argv[1:]
+            if not argv or argv[0] in ("-h", "--help"):
+                print(USAGE)
+                sys.exit(0)
+
+            cmd = argv[0]
+            rest = argv[1:]
+            if cmd == "--":
+                cmd = "run"
+
+            require_bridge()
+
+            if cmd == "status":
+                probe = (
+                    "echo \"host=$(hostname) cpus=$(nproc)\"; "
+                    "free -h | awk '/^Mem:/ {print \"mem=\"$3\"/\"$2\" avail=\"$7}'; "
+                    "df -h /workspace | awk 'NR==2 {print \"workspace=\"$3\"/\"$2\" avail=\"$4}'; "
+                    "uptime"
+                )
+                rc = subprocess.run([SSH, "-o", "ConnectTimeout=5", "luna-compute", probe]).returncode
+                sys.exit(rc)
+
+            if cmd == "shell":
+                exec_ssh("cd /workspace && exec bash -l", tty=True)
+
+            if cmd == "run":
+                subdir = ""
+                i = 0
+                while i < len(rest):
+                    if rest[i] == "--cwd":
+                        if i + 1 >= len(rest):
+                            sys.exit("luna-compute run: --cwd requires a subdirectory")
+                        subdir = rest[i + 1]
+                        i += 2
+                    elif rest[i].startswith("--cwd="):
+                        subdir = rest[i].split("=", 1)[1]
+                        i += 1
+                    elif rest[i] == "--":
+                        i += 1
+                        break
+                    else:
+                        break
+                run_args = rest[i:]
+                if not run_args:
+                    sys.exit("luna-compute run: missing command")
+                target_dir = remote_workspace_path(subdir)
+                quoted = " ".join(shlex.quote(a) for a in run_args)
+                remote_cmd = f"mkdir -p {shlex.quote(target_dir)} && cd {shlex.quote(target_dir)} && {quoted}"
+                exec_ssh(remote_cmd, tty=sys.stdin.isatty() and sys.stdout.isatty())
+
+            if cmd == "push":
+                delete = False
+                pos = []
+                for a in rest:
+                    if a == "--delete":
+                        delete = True
+                    else:
+                        pos.append(a)
+                if not pos or len(pos) > 2:
+                    sys.exit("Usage: luna-compute push [--delete] <local-path> [remote-subdir]")
+                local_path = pos[0]
+                if not os.path.exists(local_path):
+                    sys.exit(f"luna-compute push: local path does not exist: {local_path}")
+                subdir = pos[1] if len(pos) == 2 else os.path.basename(os.path.realpath(local_path))
+                target_dir = remote_workspace_path(subdir)
+                subprocess.run(
+                    [SSH, "luna-compute", f"mkdir -p {shlex.quote(target_dir)}"],
+                    check=True,
+                )
+                src = local_path.rstrip("/") + "/" if os.path.isdir(local_path) else local_path
+                rsync_args = [RSYNC, "-az", "--info=progress2"]
+                if delete:
+                    rsync_args.append("--delete")
+                rsync_args.extend(["-e", SSH, src, f"luna-compute:{target_dir}/"])
+                os.execv(RSYNC, rsync_args)
+
+            if cmd == "pull":
+                if len(rest) != 2:
+                    sys.exit("Usage: luna-compute pull <remote-subdir> <local-path>")
+                target_dir = remote_workspace_path(rest[0])
+                local_path = rest[1]
+                os.makedirs(local_path, exist_ok=True)
+                rsync_args = [
+                    RSYNC,
+                    "-az",
+                    "--info=progress2",
+                    "-e",
+                    SSH,
+                    f"luna-compute:{target_dir}/",
+                    local_path.rstrip("/") + "/",
+                ]
+                os.execv(RSYNC, rsync_args)
+
+            sys.exit(f"luna-compute: unknown command {cmd!r}\n\n{USAGE}")
+
+
+        if __name__ == "__main__":
+            main()
       '')
       socat
       sqlite
